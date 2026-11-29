@@ -129,7 +129,7 @@ For an unattended run, `-Yes` answers y to every prompt and `-Skip` answers n fo
 
 - **Languages:** Python, Node.js LTS, Go, Rust, Java (Temurin 21), .NET SDK, Ruby
 - **Build tools:** VS Build Tools + MSVC C++ toolset (compiler, linker, CRT, Windows SDK — for Rust MSVC & native modules), LLVM/Clang, MSYS2 (gcc/make)
-- **Package managers:** pnpm, Bun, Chocolatey, Scoop, pipx, uv, UniGetUI (GUI front-end) (npm/corepack come with Node; pipx via pip)
+- **Package managers:** pnpm, Bun (from its own installer for now — see the notes), Chocolatey, Scoop, pipx, uv, UniGetUI (GUI front-end) (npm/corepack come with Node; pipx via pip)
 - **Dev tools:** Git, GitHub CLI, GitHub Desktop, VS Code, Neovim (+ my [nvim config](https://github.com/26zl/nvim), opt-in), Windows Terminal, PowerShell 7, 7-Zip, VC++ Redistributables, just, jq, ripgrep, fd, adb (platform-tools)
 - **Fullstack:** Docker Desktop, VirtualBox, DBeaver, Bruno
 - **AI:** Ollama (local LLM runtime), CUDA Toolkit (GPU compute, several GB — installed only when an NVIDIA GPU is detected)
@@ -165,8 +165,11 @@ VS Build Tools and VirtualBox are large; remove those lines if you don't need th
 ## Notes
 
 - **Reboot when it finishes** to complete Sandbox, Hyper-V, and WSL2 (`wsl -l -v` to verify).
-- **Everything extra is opt-in (y/n):** Scoop, the Dev Drive, the Neovim config, Claude Code, the tweak tools (Win11Debloat, Winhance, PowerShellPerfect), GitHub sign-in, the Neovim-in-WSL step, the hardening pass and each change inside it, each dual-boot change, `winget upgrade --all` and the disk cleanup. Tweak tools each run in their own process.
+- **Everything extra is opt-in (y/n):** Scoop, the Dev Drive, the Neovim config, Claude Code, the tweak tools (Win11Debloat, Winhance, PowerShellPerfect), GitHub sign-in, the Neovim-in-WSL step, the hardening pass and each change inside it, each dual-boot change, the update step (`winget upgrade --all`, pacman for MSYS2, `bun upgrade`) and the disk cleanup. Tweak tools each run in their own process.
 - **Not behind a prompt:** the Sysmon step. It uses the `install-sysmon.ps1` next to `setup.ps1` in a clone, or downloads it and checks it against the SHA-256 pinned in `setup.ps1`.
+- **Portable packages go machine-wide:** winget 1.30 refuses to install, upgrade or remove portable packages in the user profile from an elevated session (`0x8A15007D`), and this script always runs elevated. `Install-App` retries those with `--scope machine`, which puts them under `Program Files\WinGet`, writable only by administrators. Portable packages that an earlier run put in the user profile can only be upgraded from a terminal without admin rights.
+- **Bun is not installed through winget for now:** winget 1.30 cannot install `Oven-sh.Bun` ([microsoft/winget-cli#6694](https://github.com/microsoft/winget-cli/issues/6694)), and a failed attempt leaves an empty uninstall key behind that breaks the next one. An install from Bun's own installer in `~\.bun` is left alone and updated with `bun upgrade` in the update step; without one, the run lists Bun as failed and prints the installer command.
+- **MSYS2 is updated with pacman, not winget:** it is a rolling release, its winget manifest denies upgrades, and the version winget shows stays at the installer's date. The run pins it in winget so `winget upgrade` stops listing it, and the update step runs `pacman -Syuu` until nothing is left. A core update closes every open MSYS2 window.
 - **Most installers are fetched at run time** — review their URLs and contents before you run the script; see [SECURITY.md](SECURITY.md) for which ones are pinned.
 - **Kubernetes** runs inside Docker Desktop (enable it in Settings); no separate cluster tooling is installed.
 - **Not installed here:** cloud/ops tooling (Ansible, Terraform) and Java build tools (Maven, Gradle) — use the Debian WSL, or Chocolatey/Scoop for the Java tools.

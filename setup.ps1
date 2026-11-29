@@ -111,6 +111,8 @@ Write-Event 'INFO' "run started - user=$env:USERNAME host=$env:COMPUTERNAME os=$
 # runs as a script block, where $script: would point at the caller's session instead.
 $Failed = New-Object System.Collections.Generic.List[string]
 $WingetOk = 0, -1978335189, -1978335135
+# 0x8A15007D: winget 1.30 will not install a user-scope portable package from an elevated session.
+$WingetUserScopeRefused = -1978335107
 
 function Confirm-Step {
     # One answer path for every opt-in step: -Skip and a session without a console say n,
@@ -195,6 +197,15 @@ function Install-App {
     Write-Host "==> $Id" -ForegroundColor Cyan
     if (Test-WhatIf "winget install --id $Id --source $Source") { return }
     winget install --id $Id --exact --source $Source --silent --no-upgrade --accept-source-agreements --accept-package-agreements
+    if ($LASTEXITCODE -eq $WingetUserScopeRefused) {
+        # Portable packages default to the user profile, which winget 1.30 refuses from an
+        # elevated session - and this script always runs elevated. Machine scope puts them
+        # under Program Files instead, writable only by administrators, which is also the
+        # better place for tools an elevated shell runs.
+        Write-Host "    winget refuses a user-scope portable package from an elevated session - installing it machine-wide" -ForegroundColor DarkGray
+        Write-Event 'INFO' "$Id refused in user scope from an elevated session (0x8A15007D), retrying with --scope machine"
+        winget install --id $Id --exact --source $Source --scope machine --silent --no-upgrade --accept-source-agreements --accept-package-agreements
+    }
     if ($LASTEXITCODE -eq 0) { Write-Event 'OK' "$Id installed" ; return }
     if ($WingetOk -contains $LASTEXITCODE) { Write-Event 'SKIP' "$Id already installed (exit $LASTEXITCODE)"; return }
     Write-Host "    FAILED: $Id (exit $LASTEXITCODE)" -ForegroundColor Yellow
@@ -311,7 +322,7 @@ $winget = @(
 
     # package managers
     'pnpm.pnpm'
-    'Oven-sh.Bun'
+    # Bun is handled after this loop (winget 1.30 cannot install it - see below)
     'Chocolatey.Chocolatey'
     'astral-sh.uv'                    # fast Python package/project manager
     'Devolutions.UniGetUI'           # GUI for winget/scoop/choco/pip/npm (formerly WingetUI)
@@ -362,6 +373,28 @@ $winget = @(
 Write-Host "`n=== winget apps ($($winget.Count)) ===" -ForegroundColor Magenta
 foreach ($pkg in $winget) { Install-App $pkg }
 
+# Bun: winget 1.30 cannot install Oven-sh.Bun (microsoft/winget-cli#6694, "Hash not found for
+# hardlink target"), and a failed attempt leaves an empty uninstall key behind that makes every
+# later attempt fail as well. So winget is not asked: an install from Bun's own installer in
+# ~\.bun is left alone (the upgrade step at the end runs 'bun upgrade'), and without one the run
+# says how to get it. Move 'Oven-sh.Bun' back into the list above once that issue is fixed.
+$bunExe = Join-Path $env:USERPROFILE '.bun\bin\bun.exe'
+$bunOnPath = Get-Command bun -CommandType Application -ErrorAction SilentlyContinue | Select-Object -First 1
+Write-Host "==> Bun" -ForegroundColor Cyan
+if (Test-Path -LiteralPath $bunExe) {
+    Write-Host "    already installed in ~\.bun (skipped; the upgrade step runs 'bun upgrade')" -ForegroundColor DarkGray
+    Write-Event 'SKIP' "Bun already installed ($bunExe)"
+} elseif ($bunOnPath) {
+    Write-Host "    already on PATH at $($bunOnPath.Source) (skipped)" -ForegroundColor DarkGray
+    Write-Event 'SKIP' "Bun already on PATH ($($bunOnPath.Source))"
+} elseif (-not (Test-WhatIf 'report that Bun needs its own installer (winget cannot install it)')) {
+    Write-Host "    not installed, and winget cannot install it yet (microsoft/winget-cli#6694)." -ForegroundColor Yellow
+    Write-Host "    From a terminal without admin rights, run Bun's own installer:" -ForegroundColor Yellow
+    Write-Host '      powershell -c "irm bun.sh/install.ps1 | iex"' -ForegroundColor Yellow
+    Write-Event 'FAIL' 'Bun not installed (winget cannot install Oven-sh.Bun: microsoft/winget-cli#6694)'
+    $Failed.Add('Bun (needs its own installer - see the note above)')
+}
+
 # CUDA is several GB and useless without an NVIDIA GPU, so it is gated on the hardware.
 Write-Host "`n=== CUDA toolkit (NVIDIA GPU only) ===" -ForegroundColor Magenta
 $nvidiaGpu = @(Get-CimInstance Win32_VideoController -ErrorAction SilentlyContinue |
@@ -392,6 +425,13 @@ if ($msys2Ok) {
     if ($msys2Pre) {
         Write-Host "    already installed (skipped; $msys2Root present and pacman answers)" -ForegroundColor DarkGray
         Write-Event 'SKIP' "MSYS2.MSYS2 already installed ($msys2Root)"
+    }
+    # The version winget sees stays at the installer's date, so 'winget upgrade' would list MSYS2
+    # forever, yet its manifest denies the upgrade. The pin hides it there; pacman keeps MSYS2
+    # current in the upgrade step at the end. Adding a pin that exists changes nothing.
+    if (-not (Test-WhatIf 'winget pin add --id MSYS2.MSYS2')) {
+        winget pin add --id MSYS2.MSYS2 --exact --accept-source-agreements | Out-Null
+        Write-Event 'INFO' "MSYS2.MSYS2 pinned in winget (exit $LASTEXITCODE)"
     }
 } elseif (-not $WhatIfPreference) {
     # For the two known causes below, a reinstall fails the same way, so name the actual fix.
@@ -575,7 +615,9 @@ if (Test-Path $word) {
 
 Write-Host "`n=== Desktop shortcuts (portable apps) ===" -ForegroundColor Magenta
 $desktop = [Environment]::GetFolderPath('Desktop')
-$pkgRoot = Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'
+# Portable packages sit in the user profile, or under Program Files when Install-App had to
+# install them machine-wide. A root that does not exist is skipped (SilentlyContinue below).
+$pkgRoot = (Join-Path $env:LOCALAPPDATA 'Microsoft\WinGet\Packages'), (Join-Path $env:ProgramFiles 'WinGet\Packages')
 $portables = @{
     'OO-Software.ShutUp10'            = 'shutup10.exe'   # O&O ShutUp10++ renamed the exe from OOSU10.exe
     'lostindark.DriverStoreExplorer' = 'RAPR.exe'
@@ -1098,12 +1140,54 @@ if (Confirm-Step 'DualBoot' "Check dual-boot settings?") {
 }
 
 
-# Update installed apps (opt in)
+# Update installed apps (opt in). winget updates neither MSYS2 nor Bun's own install, so the
+# same answer also runs pacman and 'bun upgrade'.
 Write-Host "`n=== Update installed apps (opt in) ===" -ForegroundColor Magenta
-if (Confirm-Step 'Upgrade' "Update all installed apps now? (winget upgrade --all)") {
+if (Confirm-Step 'Upgrade' "Update all installed apps now? (winget upgrade --all, pacman for MSYS2, bun upgrade)") {
     winget upgrade --all --silent --accept-source-agreements --accept-package-agreements
-    if ($LASTEXITCODE -ne 0) { Write-Host "    some upgrades reported issues (exit $LASTEXITCODE)" -ForegroundColor DarkGray }
+    if ($LASTEXITCODE -ne 0) {
+        Write-Host "    some upgrades reported issues (exit $LASTEXITCODE). Portable packages in the user profile" -ForegroundColor DarkGray
+        Write-Host "    cannot be upgraded from an elevated session (0x8A15007D); for those, run" -ForegroundColor DarkGray
+        Write-Host "    'winget upgrade --all' in a terminal without admin rights." -ForegroundColor DarkGray
+    }
     Write-Event 'INFO' "winget upgrade --all finished (exit $LASTEXITCODE)"
+
+    # MSYS2 is a rolling release; pacman updates it. A core update (msys2-runtime, pacman, bash)
+    # ends by closing every process of this MSYS2 install, its own shell and any open MSYS2
+    # window included, so the update runs again until pacman has nothing left to do - three
+    # rounds at most. Judged on the output, like the probe above.
+    if ($msys2Ok) {
+        Write-Host "==> MSYS2 (pacman -Syuu)" -ForegroundColor Cyan
+        $msys2Current = $false
+        $msys2Out = ''
+        for ($round = 1; $round -le 3 -and -not $msys2Current; $round++) {
+            $msys2Out = (& $msys2Bash -lc 'pacman -Syuu --noconfirm 2>&1' 2>&1 | Out-String)
+            $msys2Current = $msys2Out -match '(?s)Starting full system upgrade.*there is nothing to do'
+        }
+        if ($msys2Current) {
+            Write-Host "    up to date" -ForegroundColor DarkGray
+            Write-Event 'OK' 'MSYS2 updated with pacman'
+        } else {
+            Write-Host "    pacman did not finish the update. Its last lines:" -ForegroundColor Yellow
+            $msys2Out -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 5 |
+                ForEach-Object { Write-Host "      $($_.Trim())" -ForegroundColor Yellow }
+            Write-Event 'FAIL' 'MSYS2 update (pacman -Syuu did not finish)'
+            $Failed.Add('MSYS2 update (pacman -Syuu - see the note above)')
+        }
+    }
+
+    # Bun from its own installer is not a winget package; it updates itself.
+    if (Test-Path -LiteralPath $bunExe) {
+        Write-Host "==> Bun (bun upgrade)" -ForegroundColor Cyan
+        & $bunExe upgrade
+        if ($LASTEXITCODE -eq 0) {
+            Write-Event 'OK' 'Bun updated (bun upgrade)'
+        } else {
+            Write-Host "    bun upgrade reported exit $LASTEXITCODE" -ForegroundColor Yellow
+            Write-Event 'FAIL' "bun upgrade (exit $LASTEXITCODE)"
+            $Failed.Add('Bun upgrade')
+        }
+    }
 } else {
     Write-Host "    skipped app updates" -ForegroundColor DarkGray
     Write-Event 'SKIP' 'winget upgrade --all skipped by user'
