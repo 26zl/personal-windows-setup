@@ -213,6 +213,22 @@ function Install-App {
     $Failed.Add($Id)
 }
 
+function Invoke-Msys2Update {
+    # pacman -Syuu until pacman has nothing left to do. A core update (msys2-runtime, pacman,
+    # bash) ends by closing every process of that MSYS2 install - its own shell and any open
+    # MSYS2 window included - so it can take three rounds. Judged on the output, not the exit code.
+    param([Parameter(Mandatory)][string]$Bash)
+    $out = ''
+    for ($round = 1; $round -le 3; $round++) {
+        $out = (& $Bash -lc 'pacman -Syuu --noconfirm 2>&1' 2>&1 | Out-String)
+        if ($out -match '(?s)Starting full system upgrade.*there is nothing to do') { return $true }
+    }
+    Write-Host "    pacman did not finish the update. Its last lines:" -ForegroundColor Yellow
+    $out -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 5 |
+        ForEach-Object { Write-Host "      $($_.Trim())" -ForegroundColor Yellow }
+    return $false
+}
+
 function Invoke-Child {
     param([string]$Command)
     powershell -NoProfile -ExecutionPolicy Bypass -Command "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; $Command"
@@ -412,6 +428,8 @@ if ($nvidiaGpu.Count -gt 0) {
 $msys2Root = Join-Path "$env:SystemDrive\" 'msys64'
 $msys2Bash = Join-Path $msys2Root 'usr\bin\bash.exe'
 $msys2Pre  = Test-Path $msys2Bash
+# The C compiler MSYS2 recommends (UCRT64) and GNU make, installed with pacman below.
+$msys2Packages = 'make mingw-w64-ucrt-x86_64-gcc'
 if ($msys2Pre) { Write-Host "==> MSYS2.MSYS2" -ForegroundColor Cyan } else { Install-App 'MSYS2.MSYS2' }
 # An interrupted install leaves bash.exe behind, so probe pacman. Judge its output, not
 # $LASTEXITCODE: a blocked bash.exe raises a non-terminating error and sets no exit code.
@@ -432,6 +450,51 @@ if ($msys2Ok) {
     if (-not (Test-WhatIf 'winget pin add --id MSYS2.MSYS2')) {
         winget pin add --id MSYS2.MSYS2 --exact --accept-source-agreements | Out-Null
         Write-Event 'INFO' "MSYS2.MSYS2 pinned in winget (exit $LASTEXITCODE)"
+    }
+
+    # gcc and make. pacman installs only against a current package database (a partial upgrade
+    # can break MSYS2), so when either is missing, MSYS2 is brought up to date first. Once both
+    # are there, re-runs leave them alone; upgrading them is the update step's job.
+    Write-Host "==> MSYS2 packages: $msys2Packages" -ForegroundColor Cyan
+    $msys2Missing = (& $msys2Bash -lc "pacman -T $msys2Packages" 2>&1 | Out-String).Trim()
+    if (-not $msys2Missing) {
+        Write-Host "    already installed (skipped)" -ForegroundColor DarkGray
+        Write-Event 'SKIP' "MSYS2 packages already installed ($msys2Packages)"
+    } elseif (-not (Test-WhatIf "pacman -Syuu, then pacman -S --needed $msys2Packages")) {
+        if (Invoke-Msys2Update -Bash $msys2Bash) {
+            $null = & $msys2Bash -lc "pacman -S --needed --noconfirm $msys2Packages 2>&1" 2>&1
+            $msys2Missing = (& $msys2Bash -lc "pacman -T $msys2Packages" 2>&1 | Out-String).Trim()
+        }
+        if ($msys2Missing) {
+            Write-Host "    FAILED: still missing: $($msys2Missing -replace '\s+', ' ')" -ForegroundColor Yellow
+            Write-Event 'FAIL' "MSYS2 packages missing after pacman ($($msys2Missing -replace '\s+', ' '))"
+            $Failed.Add("MSYS2 packages ($msys2Packages)")
+        } else {
+            Write-Event 'OK' "MSYS2 packages installed ($msys2Packages)"
+        }
+    }
+    # make forks a shell for every recipe. Under system-wide mandatory ASLR that fails for an
+    # MSYS2 program without its own exception, and exceptions made for the programs present at
+    # the time do not cover a make.exe installed later. The failure is random - the DLLs land
+    # at a new address in every process, and now and then the child's happens to match - so
+    # five recipes run, each forking twice, and all five must print before make counts as working.
+    if (-not $msys2Missing -and -not $WhatIfPreference) {
+        $makeProbe = (& $msys2Bash -lc "printf '.PHONY: all p1 p2 p3 p4 p5\nall: p1 p2 p3 p4 p5\np1 p2 p3 p4 p5:\n\t@echo make-fork-ok | cat\n' | make -f -" 2>&1 | Out-String)
+        if (([regex]::Matches($makeProbe, 'make-fork-ok')).Count -lt 5) {
+            $makeExe = Join-Path $msys2Root 'usr\bin\make.exe'
+            if ($makeProbe -match 'child_info_fork|dofork|fork: retry|0xC0000142|Loaded to different address') {
+                Write-Host "    make cannot fork. Mandatory ASLR relocates the MSYS2 DLLs, which need the same address" -ForegroundColor Yellow
+                Write-Host "    in parent and child; give make.exe the exception the other MSYS2 programs have:" -ForegroundColor Yellow
+                Write-Host "      Set-ProcessMitigation -Name '$makeExe' -Disable ForceRelocateImages" -ForegroundColor Yellow
+                Write-Event 'FAIL' "make cannot fork at $makeExe (mandatory ASLR?)"
+            } else {
+                Write-Host "    make did not run a recipe. Its last lines:" -ForegroundColor Yellow
+                $makeProbe -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 3 |
+                    ForEach-Object { Write-Host "      $($_.Trim())" -ForegroundColor Yellow }
+                Write-Event 'FAIL' "make did not run a recipe at $makeExe"
+            }
+            $Failed.Add('MSYS2 make (cannot run a recipe - see the note above)')
+        }
     }
 } elseif (-not $WhatIfPreference) {
     # For the two known causes below, a reinstall fails the same way, so name the actual fix.
@@ -1152,25 +1215,13 @@ if (Confirm-Step 'Upgrade' "Update all installed apps now? (winget upgrade --all
     }
     Write-Event 'INFO' "winget upgrade --all finished (exit $LASTEXITCODE)"
 
-    # MSYS2 is a rolling release; pacman updates it. A core update (msys2-runtime, pacman, bash)
-    # ends by closing every process of this MSYS2 install, its own shell and any open MSYS2
-    # window included, so the update runs again until pacman has nothing left to do - three
-    # rounds at most. Judged on the output, like the probe above.
+    # MSYS2 is a rolling release whose winget manifest denies upgrades; pacman updates it.
     if ($msys2Ok) {
         Write-Host "==> MSYS2 (pacman -Syuu)" -ForegroundColor Cyan
-        $msys2Current = $false
-        $msys2Out = ''
-        for ($round = 1; $round -le 3 -and -not $msys2Current; $round++) {
-            $msys2Out = (& $msys2Bash -lc 'pacman -Syuu --noconfirm 2>&1' 2>&1 | Out-String)
-            $msys2Current = $msys2Out -match '(?s)Starting full system upgrade.*there is nothing to do'
-        }
-        if ($msys2Current) {
+        if (Invoke-Msys2Update -Bash $msys2Bash) {
             Write-Host "    up to date" -ForegroundColor DarkGray
             Write-Event 'OK' 'MSYS2 updated with pacman'
         } else {
-            Write-Host "    pacman did not finish the update. Its last lines:" -ForegroundColor Yellow
-            $msys2Out -split "`n" | Where-Object { $_.Trim() } | Select-Object -Last 5 |
-                ForEach-Object { Write-Host "      $($_.Trim())" -ForegroundColor Yellow }
             Write-Event 'FAIL' 'MSYS2 update (pacman -Syuu did not finish)'
             $Failed.Add('MSYS2 update (pacman -Syuu - see the note above)')
         }

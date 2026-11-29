@@ -128,7 +128,7 @@ For an unattended run, `-Yes` answers y to every prompt and `-Skip` answers n fo
 ## What it installs
 
 - **Languages:** Python, Node.js LTS, Go, Rust, Java (Temurin 21), .NET SDK, Ruby
-- **Build tools:** VS Build Tools + MSVC C++ toolset (compiler, linker, CRT, Windows SDK — for Rust MSVC & native modules), LLVM/Clang, MSYS2 (gcc/make)
+- **Build tools:** VS Build Tools + MSVC C++ toolset (compiler, linker, CRT, Windows SDK — for Rust MSVC & native modules), LLVM/Clang, MSYS2 with gcc (UCRT64) and make from pacman
 - **Package managers:** pnpm, Bun (from its own installer for now — see the notes), Chocolatey, Scoop, pipx, uv, UniGetUI (GUI front-end) (npm/corepack come with Node; pipx via pip)
 - **Dev tools:** Git, GitHub CLI, GitHub Desktop, VS Code, Neovim (+ my [nvim config](https://github.com/26zl/nvim), opt-in), Windows Terminal, PowerShell 7, 7-Zip, VC++ Redistributables, just, jq, ripgrep, fd, adb (platform-tools)
 - **Fullstack:** Docker Desktop, VirtualBox, DBeaver, Bruno
@@ -170,6 +170,7 @@ VS Build Tools and VirtualBox are large; remove those lines if you don't need th
 - **Portable packages go machine-wide:** winget 1.30 refuses to install, upgrade or remove portable packages in the user profile from an elevated session (`0x8A15007D`), and this script always runs elevated. `Install-App` retries those with `--scope machine`, which puts them under `Program Files\WinGet`, writable only by administrators. Portable packages that an earlier run put in the user profile can only be upgraded from a terminal without admin rights.
 - **Bun is not installed through winget for now:** winget 1.30 cannot install `Oven-sh.Bun` ([microsoft/winget-cli#6694](https://github.com/microsoft/winget-cli/issues/6694)), and a failed attempt leaves an empty uninstall key behind that breaks the next one. An install from Bun's own installer in `~\.bun` is left alone and updated with `bun upgrade` in the update step; without one, the run lists Bun as failed and prints the installer command.
 - **MSYS2 is updated with pacman, not winget:** it is a rolling release, its winget manifest denies upgrades, and the version winget shows stays at the installer's date. The run pins it in winget so `winget upgrade` stops listing it, and the update step runs `pacman -Syuu` until nothing is left. A core update closes every open MSYS2 window.
+- **gcc and make come from pacman:** `mingw-w64-ucrt-x86_64-gcc` (the UCRT64 toolchain MSYS2 recommends) and `make`, installed after a full update because pacman does not support partial upgrades. Use them from the *MSYS2 UCRT64* shell. Under system-wide mandatory ASLR, every MSYS2 program needs an exploit-protection exception to `fork()`, and exceptions made for the programs present at the time do not cover a `make.exe` installed later, so the run tests that make can run a recipe and prints the `Set-ProcessMitigation` command when it cannot.
 - **Most installers are fetched at run time** — review their URLs and contents before you run the script; see [SECURITY.md](SECURITY.md) for which ones are pinned.
 - **Kubernetes** runs inside Docker Desktop (enable it in Settings); no separate cluster tooling is installed.
 - **Not installed here:** cloud/ops tooling (Ansible, Terraform) and Java build tools (Maven, Gradle) — use the Debian WSL, or Chocolatey/Scoop for the Java tools.
