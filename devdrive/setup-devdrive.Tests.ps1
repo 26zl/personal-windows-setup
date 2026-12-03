@@ -124,6 +124,24 @@ Describe 'Change contract' {
         $vhd.Body.Extent.Text | Should -Match 'New-StagingDirectory'
         ($script:Functions | Where-Object { $_.Name -eq 'New-StagingDirectory' }).Body.Extent.Text | Should -Match 'SystemRoot'
     }
+
+    It 'gives the folder of a reused VHDX the ACL of a new one before the attach task' {
+        $setup = $script:Functions | Where-Object { $_.Name -eq 'Invoke-DevDriveSetup' }
+        $commands = @($setup.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $secured = @($commands | Where-Object { $_.GetCommandName() -eq 'New-SecuredDirectory' -and $_.Extent.Text -match 'Split-Path -Parent \$vhd|\$vhdFolder' })
+        $secured.Count | Should -Be 2
+        $acl = '-Owner $AdminsSid -FullControl @($AdminsSid, $SystemSid) -ReadOnly @($UsersSid)'
+        foreach ($call in $secured) { $call.Extent.Text | Should -Match ([regex]::Escape($acl)) }
+        $reuse = $secured | Where-Object { $_.Extent.Text -match '-Exact\b' }
+        $task = $commands | Where-Object { $_.GetCommandName() -eq 'Register-DevDriveAttachTask' } | Select-Object -First 1
+        $reuse.Extent.StartOffset | Should -BeLessThan $task.Extent.StartOffset
+        # Outside the branch that creates a new VHDX, so it runs for an existing one as well.
+        $node = $reuse.Parent
+        while ($node) {
+            ($node -is [System.Management.Automation.Language.IfStatementAst] -and $node.Clauses[0].Item1.Extent.Text -eq '-not $letter') | Should -BeFalse
+            $node = $node.Parent
+        }
+    }
 }
 
 Describe 'Drive letter choice' {
@@ -328,5 +346,43 @@ Describe 'Projects already on the Dev Drive' {
         $found.Count | Should -Be 2
         $found | Should -Contain 'new-project'
         $found | Should -Contain '.env.local'
+    }
+}
+
+Describe 'Folder of an existing VHDX' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Test-OwnVhdFolder' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'takes a folder that holds nothing but virtual disks' {
+        $folder = Join-Path $TestDrive 'DevDrive'
+        $null = New-Item -ItemType Directory -Path $folder
+        Test-OwnVhdFolder -Path $folder | Should -BeTrue
+        $null = New-Item -ItemType File -Path (Join-Path $folder 'DevDrive.vhdx'), (Join-Path $folder 'Old.VHD')
+        Test-OwnVhdFolder -Path $folder | Should -BeTrue
+    }
+
+    It 'leaves alone a folder with anything else in it, a drive root and a missing folder' {
+        $notes = Join-Path $TestDrive 'Notes'
+        $null = New-Item -ItemType Directory -Path $notes
+        $null = New-Item -ItemType File -Path (Join-Path $notes 'DevDrive.vhdx'), (Join-Path $notes 'notes.txt')
+        Test-OwnVhdFolder -Path $notes | Should -BeFalse
+        $nested = Join-Path $TestDrive 'Nested'
+        $null = New-Item -ItemType Directory -Path (Join-Path $nested 'VMs') -Force
+        $null = New-Item -ItemType File -Path (Join-Path $nested 'DevDrive.vhdx')
+        Test-OwnVhdFolder -Path $nested | Should -BeFalse
+        Test-OwnVhdFolder -Path ([IO.Path]::GetPathRoot($TestDrive)) | Should -BeFalse
+        Test-OwnVhdFolder -Path (Join-Path $TestDrive 'missing') | Should -BeFalse
+    }
+
+    It 'leaves alone a folder reached through a link' {
+        $target = Join-Path $TestDrive 'Target'
+        $null = New-Item -ItemType Directory -Path $target
+        $link = Join-Path $TestDrive 'Link'
+        # A junction needs no privilege on Windows; elsewhere a symbolic link stands in for it.
+        $type = if ([IO.Path]::DirectorySeparatorChar -eq '\') { 'Junction' } else { 'SymbolicLink' }
+        $null = New-Item -ItemType $type -Path $link -Target $target
+        Test-OwnVhdFolder -Path $link | Should -BeFalse
     }
 }

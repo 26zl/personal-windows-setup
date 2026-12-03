@@ -339,16 +339,28 @@ function Get-ForeignEntry {
         ForEach-Object { $_.Name })
 }
 
+function Test-OwnVhdFolder {
+    # True for a real folder, not a drive root or a link, that holds nothing but virtual disks, so an
+    # inheritable ACL meant for the VHDX reaches nothing else.
+    param([string]$Path)
+    $folder = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $folder -or -not $folder.PSIsContainer -or -not $folder.Parent -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    try { $entries = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) } catch { return $false }
+    -not @($entries | Where-Object { $_.PSIsContainer -or $_.Extension -notmatch '^\.a?vhdx?$' })
+}
+
 # Changes (each asks ShouldProcess, so -WhatIf previews them)
 
 function New-SecuredDirectory {
     # Creates or re-secures $Path with a protected ACL: full control for $FullControl, read for $ReadOnly.
+    # -Exact also removes entries for any other account and extra rights of the listed ones.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$Path,
         [Security.Principal.SecurityIdentifier]$Owner,
         [Security.Principal.SecurityIdentifier[]]$FullControl,
-        [Security.Principal.SecurityIdentifier[]]$ReadOnly = @()
+        [Security.Principal.SecurityIdentifier[]]$ReadOnly = @(),
+        [switch]$Exact
     )
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -369,7 +381,17 @@ function New-SecuredDirectory {
         $ok = $current.AreAccessRulesProtected -and $current.GetOwner([Security.Principal.SecurityIdentifier]) -eq $Owner
         foreach ($sid in $FullControl) { if (-not (& $has $sid 'FullControl')) { $ok = $false } }
         foreach ($sid in $ReadOnly) { if (-not (& $has $sid 'ReadAndExecute')) { $ok = $false } }
+        if ($Exact) {
+            $key = { '{0}|{1}|{2}|{3}|{4}' -f $_.IdentityReference, [int]$_.FileSystemRights, $_.InheritanceFlags, $_.PropagationFlags, $_.AccessControlType }
+            $want = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | ForEach-Object $key | Sort-Object) -join ';'
+            $now = @($current.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object $key | Sort-Object) -join ';'
+            if ($now -ne $want) { $ok = $false }
+        }
         if ($ok) { return }
+        if ($Exact) {
+            if ($PSCmdlet.ShouldProcess($Path, 'restrict access to the listed accounts only')) { Set-Acl -LiteralPath $Path -AclObject $acl }
+            return
+        }
         foreach ($rule in $rules) {
             if (@($FullControl) -notcontains $rule.IdentityReference -and @($ReadOnly) -notcontains $rule.IdentityReference) { $acl.AddAccessRule($rule) }
         }
@@ -833,6 +855,13 @@ function Invoke-DevDriveSetup {
 
     if ($isAdmin -and (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue)) { Set-DevDriveTrust -Letter $letter }
     if ($vhd) {
+        # The SYSTEM task attaches whatever VHDX sits in this folder, so a reused one gets the same ACL as a new one.
+        $vhdFolder = Split-Path -Parent $vhd
+        if (Test-OwnVhdFolder -Path $vhdFolder) {
+            New-SecuredDirectory -Path $vhdFolder -Owner $AdminsSid -FullControl @($AdminsSid, $SystemSid) -ReadOnly @($UsersSid) -Exact
+        } elseif (Test-Path -LiteralPath $vhdFolder) {
+            Write-Note "$vhdFolder also holds other files or is a link, so it keeps its current access: make sure only administrators can change it"
+        }
         Write-Step 'Attach at startup'
         Register-DevDriveAttachTask -Path $vhd
     }

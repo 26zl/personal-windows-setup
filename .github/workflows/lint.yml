@@ -295,4 +295,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { Write-Host "::error::the re-run failed (exit $LASTEXITCODE)"; exit 1 }
           # Every line the script prints when it changes something.
           if ($second -match '\(set\)|registered|marked as trusted|picks this up|new Dev Drive|copying |Desktop shortcut created|is now hidden') { Write-Host '::error::the re-run changed something'; exit 1 }
-          Write-Host "OK  Dev Drive ${letter}: trusted, caches, projects and Desktop shortcut in place, re-run changed nothing"
+
+          # A reused VHDX folder gets the ACL of a new one back, without an entry added for another account.
+          $vhdFolder = Split-Path -Parent $vhd
+          $acl = Get-Acl -LiteralPath $vhdFolder
+          $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule((New-Object System.Security.Principal.SecurityIdentifier('S-1-5-11')), 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+          Set-Acl -LiteralPath $vhdFolder -AclObject $acl
+          $third = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\devdrive\setup-devdrive.ps1 -VhdPath $vhd -SizeGB 50 | Out-String
+          Write-Host $third
+          if ($LASTEXITCODE -ne 0) { Write-Host "::error::the run after loosening the VHDX folder failed (exit $LASTEXITCODE)"; exit 1 }
+          $folderAcl = Get-Acl -LiteralPath $vhdFolder
+          $sids = @($folderAcl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object { $_.IdentityReference.Value } | Sort-Object)
+          if (-not $folderAcl.AreAccessRulesProtected -or ($sids -join ',') -ne 'S-1-5-18,S-1-5-32-544,S-1-5-32-545') { Write-Host "::error::the VHDX folder has these entries after the re-run: $($sids -join ', ')"; exit 1 }
+          if (@((Get-Acl -LiteralPath $vhd).GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | Where-Object { $_.IdentityReference.Value -eq 'S-1-5-11' })) { Write-Host '::error::the VHDX file still grants Authenticated Users access'; exit 1 }
+          Write-Host "OK  Dev Drive ${letter}: trusted, caches, projects and Desktop shortcut in place, re-run changed nothing, a loosened VHDX folder was locked down again"
