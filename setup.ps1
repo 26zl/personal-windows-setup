@@ -66,7 +66,7 @@ $ErrorActionPreference = 'Continue'
 # refresh them with Get-FileHash in the same commit as the file (CI checks they match).
 $RepoRaw            = "https://github.com/26zl/personal-windows-setup/raw/$RepoRef"
 $sysmonScriptSha256 = 'B4428769F1614E02AF08EEB7EB32AC2BD065EF9811021525C6591D05470BD4EB'
-$hardenScriptSha256 = '6AC18B73FE15EF041A9CE584D505E441AD07B5B639A996693CF90D642ED3D31D'
+$hardenScriptSha256 = '1CC4504F1BAE77B1038D7F0E7CDBB71D5F1B77BE3782957E64D24EE1CC3C4EFB'
 $devDriveScriptSha256 = 'F18313CF12D738938F041746161A8156668BFC4B69D158DAB7398809A7A92D5B'
 # Installers from the owner's other repos: one commit each, plus the file's SHA-256.
 $nvimInstallerCommit = '55ea8ac1ceb2b0a977243a5f190911a6b1015178'

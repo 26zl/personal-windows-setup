@@ -71,6 +71,7 @@ $asrTargets = [ordered]@{
 }
 # Windows default. Defender deletes quarantined files (and the threat history with them) after
 # this many days, so a value well below it destroys the evidence before anyone looks at it.
+# 0 keeps them indefinitely, which is longer than the default, not shorter.
 $quarantineDefaultDays = 90
 $asrPolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\Rules'
 $netbtKey     = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
@@ -267,7 +268,7 @@ Write-Host "  --- current state ---" -ForegroundColor White
 if ($mp) {
     Write-Host ("  ASR rules below Block          : {0} of {1} targeted" -f $asrPending.Count, $asrTargets.Count) -ForegroundColor Gray
     Write-Host ("  Defender exclusions            : {0}" -f $(if ($exclTotal -eq 0) { 'none (good)' } else { "$exclTotal - unscanned, so review them" })) -ForegroundColor Gray
-    Write-Host ("  Quarantine kept for            : {0}" -f $(if ($null -eq $quarantineDays) { 'unknown' } elseif ($quarantineDays -ge $quarantineDefaultDays) { "$quarantineDays days (default or better)" } else { "$quarantineDays days - below the $quarantineDefaultDays-day default" })) -ForegroundColor Gray
+    Write-Host ("  Quarantine kept for            : {0}" -f $(if ($null -eq $quarantineDays) { 'unknown' } elseif ($quarantineDays -eq 0) { 'indefinitely (0 = never purged, good)' } elseif ($quarantineDays -ge $quarantineDefaultDays) { "$quarantineDays days (default or better)" } else { "$quarantineDays days - below the $quarantineDefaultDays-day default" })) -ForegroundColor Gray
 }
 $nbStaleNote = if ($nbStale.Count -gt 0) { " (+$($nbStale.Count) stale entr$(if ($nbStale.Count -eq 1) { 'y' } else { 'ies' }) from removed adapters)" } else { '' }
 Write-Host ("  NetBIOS over TCP/IP            : {0}{1}" -f $(if ($nbOn.Count -eq 0) { 'disabled on every live interface (good)' } else { "still on/DHCP-controlled on $($nbOn.Count) of $($nbLive.Count) live" }), $nbStaleNote) -ForegroundColor Gray
@@ -341,7 +342,7 @@ if ($mp -and $exclTotal -gt 0) {
     }
 }
 
-if ($mp -and $null -ne $quarantineDays -and $quarantineDays -lt $quarantineDefaultDays) {
+if ($mp -and $null -ne $quarantineDays -and $quarantineDays -gt 0 -and $quarantineDays -lt $quarantineDefaultDays) {
     $offered = $true
     Write-Host "  Defender deletes quarantined files after $quarantineDays day(s) instead of the $quarantineDefaultDays-day default." -ForegroundColor DarkGray
     Write-Host "  The file and the threat history go with it, so something noticed a week later cannot be looked at." -ForegroundColor DarkGray
