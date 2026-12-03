@@ -328,7 +328,7 @@ $winget = @(
     'GoLang.Go'
     'Rustlang.Rustup'
     'EclipseAdoptium.Temurin.21.JDK'  # Java 21 LTS
-    'Microsoft.DotNet.SDK.8'
+    'Microsoft.DotNet.SDK.10'         # .NET 10 LTS
     'RubyInstallerTeam.Ruby.3.4'      # Ruby 3.4
 
     # native build toolchains (C/C++, Rust MSVC, native node/python modules)

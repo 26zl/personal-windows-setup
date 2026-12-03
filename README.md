@@ -127,7 +127,7 @@ For an unattended run, `-Yes` answers y to every prompt and `-Skip` answers n fo
 
 ## What it installs
 
-- **Languages:** Python, Node.js LTS, Go, Rust, Java (Temurin 21), .NET SDK, Ruby
+- **Languages:** Python, Node.js LTS, Go, Rust, Java (Temurin 21), .NET SDK 10, Ruby
 - **Build tools:** VS Build Tools + MSVC C++ toolset (compiler, linker, CRT, Windows SDK — for Rust MSVC & native modules), LLVM/Clang, MSYS2 with gcc (UCRT64) and make from pacman
 - **Package managers:** pnpm, Bun (from its own installer for now — see the notes), Chocolatey, Scoop, pipx, uv, UniGetUI (GUI front-end) (npm/corepack come with Node; pipx via pip)
 - **Dev tools:** Git, GitHub CLI, GitHub Desktop, VS Code, Neovim (+ my [nvim config](https://github.com/26zl/nvim), opt-in), Windows Terminal, PowerShell 7, 7-Zip, VC++ Redistributables, just, jq, ripgrep, fd, adb (platform-tools)
