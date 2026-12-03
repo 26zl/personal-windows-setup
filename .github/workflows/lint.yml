@@ -175,6 +175,26 @@ jobs:
             exit 1
           }
           Write-Host 'OK  nothing changed and nothing was written'
+      - name: Install Sysmon refuses a junction at %ProgramData%\Sysmon
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:ProgramData 'Sysmon'
+          if (Test-Path -LiteralPath $dir) { Write-Host "::warning::$dir already exists on this runner; the junction check was not exercised"; exit 0 }
+          $target = Join-Path $env:RUNNER_TEMP 'sysmon-junction-target'
+          $null = New-Item -ItemType Directory -Path $target
+          $null = New-Item -ItemType Junction -Path $dir -Target $target
+          try {
+            $out = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\sysmon\install-sysmon.ps1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $out
+            if ($code -eq 0 -or $out -notmatch 'junction or symbolic link') { Write-Host "::error::install-sysmon.ps1 did not refuse the junction (exit $code)"; exit 1 }
+            if (Get-ChildItem -LiteralPath $target -Force) { Write-Host '::error::files were written through the junction'; exit 1 }
+            Write-Host 'OK  refused the junction and wrote nothing through it'
+          } finally {
+            # rmdir without /s removes only the junction.
+            cmd.exe /c rmdir "$dir"
+          }
       - name: Install Sysmon for real, re-run it, and keep a larger log
         shell: powershell
         run: |
@@ -193,6 +213,8 @@ jobs:
           if (-not $svc -or $svc.State -ne 'Running') { Write-Host '::error::Sysmon is not running'; exit 1 }
           $left = @(Get-ChildItem (Join-Path $env:SystemRoot 'Temp') -Directory -Filter 'windows-setup-*' -ErrorAction SilentlyContinue)
           if ($left) { Write-Host "::error::staging folders left behind: $($left.Name -join ', ')"; exit 1 }
+          $kept = Join-Path $env:ProgramData 'Sysmon\sysmonconfig-export.xml'
+          if ((Get-FileHash -LiteralPath $kept -ErrorAction SilentlyContinue).Hash -ne (Get-FileHash .\sysmon\sysmonconfig-export.xml).Hash) { Write-Host "::error::no current copy of the config at $kept"; exit 1 }
           Write-Host "OK  $($svc.Name) running, log kept at $max bytes, no staging folder left"
       - name: Create a Dev Drive for real, move a projects folder onto it, and re-run it
         shell: powershell
