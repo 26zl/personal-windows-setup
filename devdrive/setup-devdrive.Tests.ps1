@@ -271,3 +271,46 @@ Describe 'Backup of the original projects folder' {
             Should -Be '\\nas\share\Projects-backup-20261123-0033'
     }
 }
+
+Describe 'Projects already on the Dev Drive' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Get-ForeignEntry' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'looks before robocopy /MIR can delete anything there' {
+        $move = $script:Functions | Where-Object { $_.Name -eq 'Move-ProjectFolder' }
+        $commands = @($move.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] }, $true))
+        $guard = $commands | Where-Object { $_.GetCommandName() -eq 'Get-ForeignEntry' } | Select-Object -First 1
+        $mirror = $commands | Where-Object { $_.GetCommandName() -match '^robocopy(\.exe)?$' -and $_.Extent.Text -match '/MIR' } | Select-Object -First 1
+        $guard | Should -Not -BeNullOrEmpty
+        $mirror | Should -Not -BeNullOrEmpty
+        $guard.Extent.StartOffset | Should -BeLessThan $mirror.Extent.StartOffset
+    }
+
+    It 'finds nothing when the folder is missing, empty or holds only what the original has' {
+        $src = Join-Path $TestDrive 'original'
+        $dst = Join-Path $TestDrive 'devdrive'
+        $null = New-Item -ItemType Directory -Path (Join-Path $src 'demo') -Force
+        $null = New-Item -ItemType File -Path (Join-Path $src 'notes.txt') -Force
+        @(Get-ForeignEntry -Source $src -Destination $dst) | Should -BeNullOrEmpty
+        $null = New-Item -ItemType Directory -Path $dst -Force
+        @(Get-ForeignEntry -Source $src -Destination $dst) | Should -BeNullOrEmpty
+        # A run whose rename failed left this copy behind; robocopy leaves node_modules alone.
+        $null = New-Item -ItemType Directory -Path (Join-Path $dst 'demo'), (Join-Path $dst 'node_modules') -Force
+        $null = New-Item -ItemType File -Path (Join-Path $dst 'notes.txt') -Force
+        @(Get-ForeignEntry -Source $src -Destination $dst) | Should -BeNullOrEmpty
+    }
+
+    It 'names what only the Dev Drive folder holds, hidden entries included' {
+        $src = Join-Path $TestDrive 'original2'
+        $dst = Join-Path $TestDrive 'devdrive2'
+        $null = New-Item -ItemType Directory -Path (Join-Path $src 'demo'), (Join-Path $dst 'demo'), (Join-Path $dst 'new-project') -Force
+        $hidden = New-Item -ItemType File -Path (Join-Path $dst '.env.local') -Force
+        if ([IO.Path]::DirectorySeparatorChar -eq '\') { $hidden.Attributes = $hidden.Attributes -bor [IO.FileAttributes]::Hidden }
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 2
+        $found | Should -Contain 'new-project'
+        $found | Should -Contain '.env.local'
+    }
+}

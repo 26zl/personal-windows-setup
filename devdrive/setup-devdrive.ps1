@@ -25,7 +25,8 @@
        on the Desktop. -MoveProjectsFrom copies an existing folder there without node_modules,
        checks the copy file by file and per git repository, renames the original to
        <name>-backup-<date> (in %USERPROFILE%, or beside the folder when that is on another
-       drive) and leaves a link at the old path, hidden when it is on the Desktop.
+       drive) and leaves a link at the old path, hidden when it is on the Desktop. It stops
+       before copying when <ProjectsFolder> holds anything the original does not have.
 
   It does not change Defender. Performance mode (asynchronous scanning on trusted Dev Drives)
   is reported, not switched: hardening baselines often turn it off on purpose.
@@ -331,6 +332,15 @@ function Get-GitSnapshot {
         $result[$dir.Name] = "$head|$state"
     }
     $result
+}
+
+function Get-ForeignEntry {
+    # Names directly in $Destination that $Source lacks; robocopy /MIR deletes them, except node_modules, which it skips.
+    param([string]$Source, [string]$Destination)
+    if (-not (Test-Path -LiteralPath $Destination -PathType Container)) { return @() }
+    @(Get-ChildItem -LiteralPath $Destination -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'node_modules' -and -not (Test-Path -LiteralPath (Join-Path $Source $_.Name)) } |
+        ForEach-Object { $_.Name })
 }
 
 # ---------------------------------------------------------------------------------------------
@@ -668,6 +678,9 @@ function Move-ProjectFolder {
     if (-not $item.Parent) { throw "$Source is the root of a drive; move a folder instead" }
     $backup = Get-BackupPath -Source $item.FullName -UserProfile $env:USERPROFILE -Stamp (Get-Date)
     if (-not $PSCmdlet.ShouldProcess($Source, "copy to $Destination, check it, rename the original to $backup and leave a link")) { return }
+    # The copy mirrors $Source, so work that exists only on the Dev Drive would be deleted.
+    $foreign = @(Get-ForeignEntry -Source $item.FullName -Destination $Destination)
+    if ($foreign.Count) { throw "$Destination holds entries that $Source does not have, and the copy would delete them: $($foreign -join ', '). Move them out of $Destination and run this again; nothing was copied." }
 
     Write-Detail "copying $Source to $Destination (node_modules is left out; reinstall it from the lockfile)"
     $output = & robocopy.exe $Source $Destination /MIR /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /MT:16 /NP /NFL /NDL 2>&1
