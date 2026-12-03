@@ -473,7 +473,8 @@ function Register-DevDriveAttachTask {
     # Windows forgets attached VHDX files at shutdown; this attaches it again at every boot.
     [CmdletBinding(SupportsShouldProcess)]
     param([string]$Path)
-    $command = "`$p = '$Path'; if (-not (Get-DiskImage -ImagePath `$p).Attached) { Mount-DiskImage -ImagePath `$p | Out-Null }"
+    # A reused VHDX path is not validated, so a quote in it must not end the string in a command run as SYSTEM.
+    $command = "`$p = '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Path))'; if (-not (Get-DiskImage -ImagePath `$p).Attached) { Mount-DiskImage -ImagePath `$p | Out-Null }"
     $arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -Command `"$command`""
     $existing = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existing -and @($existing.Actions).Count -eq 1 -and $existing.Actions[0].Arguments -eq $arguments -and $existing.Principal.UserId -match 'SYSTEM|S-1-5-18') {

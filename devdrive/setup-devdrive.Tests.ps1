@@ -103,6 +103,22 @@ Describe 'Change contract' {
         $text | Should -Not -Match '-File'
     }
 
+    It 'keeps a quote in the VHDX path inside the string of that command' {
+        $task = $script:Functions | Where-Object { $_.Name -eq 'Register-DevDriveAttachTask' }
+        $assignment = $task.Body.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$command' }, $true) |
+            Select-Object -First 1
+        $build = [scriptblock]::Create('param($Path) ' + $assignment.Extent.Text + '; $command')
+        # PowerShell also ends a single-quoted string at a typographic quote such as U+2019.
+        $path = "C:\Users\O'Brien\Dev$([char]0x2019)Drive'; Remove-Item C:\x; '\DevDrive.vhdx"
+        $tokens = $null
+        $errors = $null
+        $ast = [System.Management.Automation.Language.Parser]::ParseInput((& $build $path), [ref]$tokens, [ref]$errors)
+        $errors | Should -BeNullOrEmpty
+        $ast.EndBlock.Statements.Count | Should -Be 2
+        $ast.EndBlock.Statements[0].Right.Expression.Value | Should -Be $path
+    }
+
     It 'writes the diskpart script into an admin-only staging folder' {
         $vhd = $script:Functions | Where-Object { $_.Name -eq 'New-DevDriveVhd' }
         $vhd.Body.Extent.Text | Should -Match 'New-StagingDirectory'
