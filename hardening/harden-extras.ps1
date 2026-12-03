@@ -10,8 +10,10 @@
     ASR rules -> Block      Add-MpPreference -AttackSurfaceReductionRules_Ids <id>
                             -AttackSurfaceReductionRules_Actions Disabled, or put the id
                             back under ...\Windows Defender Exploit Guard\ASR\Rules
-    Defender exclusions     Add-MpPreference -ExclusionPath '<path>'
-    Quarantine retention    Set-MpPreference -QuarantinePurgeItemsAfterDelay <days>
+    Defender exclusions     Add-MpPreference -ExclusionPath, -ExclusionProcess or
+                            -ExclusionExtension '<value>', from the change record's list
+    Quarantine retention    Set-MpPreference -QuarantinePurgeItemsAfterDelay <days>, and
+                            PurgeItemsAfterDelay under Policies\...\Quarantine if it is set
     NetBIOS over TCP/IP     NetbiosOptions = 0 under NetBT\Parameters\Interfaces\*
     AutoPlay / AutoRun      remove NoDriveTypeAutoRun + NoAutorun under Policies\Explorer
     NTLMv2 only             remove LmCompatibilityLevel under Control\Lsa
@@ -316,7 +318,7 @@ if ($mp -and $exclTotal -gt 0) {
     $exclPath    | ForEach-Object { Write-Host "    - path:      $_" -ForegroundColor DarkGray }
     $exclProcess | ForEach-Object { Write-Host "    - process:   $_" -ForegroundColor DarkGray }
     $exclExt     | ForEach-Object { Write-Host "    - extension: $_" -ForegroundColor DarkGray }
-    Write-Host "  Keep only the ones you can justify; the change record keeps the full list, and Add-MpPreference -ExclusionPath '<path>' re-adds one." -ForegroundColor DarkGray
+    Write-Host "  Keep only the ones you can justify; the change record keeps the full list, and Add-MpPreference -ExclusionPath, -ExclusionProcess or -ExclusionExtension re-adds one." -ForegroundColor DarkGray
     if (Confirm-Change "Remove all $exclTotal Defender exclusion(s)?") {
         Start-ChangeRecord
         try {
