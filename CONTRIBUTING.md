@@ -29,7 +29,8 @@ could be abused before it is fixed, use the private route in
 2. Say in the pull request what you ran it on (Windows version, 5.1 or 7).
    Most behaviour cannot be exercised outside Windows; CI covers parsing,
    static analysis, the contract tests, the pins, and a disposable Windows
-   runner that installs Sysmon and runs the hardening pass answering `n`.
+   runner that installs Sysmon, runs the hardening pass answering `n`, and
+   creates a Dev Drive, moves a projects folder onto it and runs that again.
 3. Write commit messages that say what changed and why, in the imperative
    ("Pin the nvim installer to a commit"), not "Fix" or "Fixes".
 
@@ -44,7 +45,8 @@ The same checks CI runs, from a clone:
 Import-Module (./.github/scripts/Install-PinnedModule.ps1 -Name PSScriptAnalyzer -Version 1.25.0 -Sha256 14E634C828EB98EFB9F40B2918BA90F139ED5ECCDF663A2A747736D996995D60)
 Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 
-# Contract tests for setup.ps1, the health check and the hardening pass.
+# Contract tests for setup.ps1, the health check, the hardening pass and the
+# Dev Drive setup.
 # They parse the scripts, not run them.
 Import-Module (./.github/scripts/Install-PinnedModule.ps1 -Name Pester -Version 5.7.1 -Sha256 4A27904C6814A5FBE4758F8E49861F6A1994AEE77B71165A5C43C0371BA6C580)
 Invoke-Pester -Path . -Output Detailed
