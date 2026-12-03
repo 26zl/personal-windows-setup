@@ -64,6 +64,7 @@ $ErrorActionPreference = 'Continue'
 # gaming box with false positives, and PSExec/WMI (d1e49aac-8f56-4280-b9ba-993a6d77406c) breaks
 # Sysinternals and remote admin. Preview rules can change between Defender platform updates;
 # turn those off first if something legitimate gets blocked.
+# PleaseTweakWindows' "Attack Surface Reduction (ASR) rules" tweak sets these five to Block too; change both together.
 $asrTargets = [ordered]@{
     '56a863a9-875e-4185-98a7-b882c64b5ce5' = 'abuse of exploited vulnerable signed drivers'
     'c0033c00-d16d-4114-a5a0-dc9b3a7d2ceb' = 'copied or impersonated system tools [preview rule]'
@@ -387,6 +388,7 @@ if ($nbOn.Count -gt 0) {
     # adapter is ever reinstalled into the same interface key.
     if (Confirm-Change "Disable NetBIOS on $($nbLive.Count) live interface(s)$nbStaleNote?") {
         Start-ChangeRecord
+        # PleaseTweakWindows' "Improve network security" tweak sets the same NetbiosOptions 2; change both together.
         foreach ($iface in $nbIfaces) {
             try { Set-ItemProperty $iface.PSPath -Name NetbiosOptions -Value 2 -Type DWord -ErrorAction Stop }
             catch { Write-Host "    $($iface.PSChildName): $($_.Exception.Message)" -ForegroundColor Yellow }
@@ -408,6 +410,7 @@ if (-not $autoRunOff) {
             # New-Item -Force on an EXISTING registry key recreates it and deletes
             # every value in it, so only create the key when it is actually missing.
             if (-not (Test-Path $explorerKey)) { $null = New-Item $explorerKey -Force }
+            # PleaseTweakWindows' "Disable AutoPlay and AutoRun" tweak sets the same two values; change both together.
             Set-ItemProperty $explorerKey -Name NoDriveTypeAutoRun -Value 255 -Type DWord -ErrorAction Stop
             Set-ItemProperty $explorerKey -Name NoAutorun -Value 1 -Type DWord -ErrorAction Stop
             Write-Host "    AutoPlay/AutoRun disabled by policy" -ForegroundColor DarkGray
@@ -426,6 +429,7 @@ if ($null -eq $lmLevel -or $lmLevel -lt 5) {
     if (Confirm-Change "Restrict NTLM to v2 only? (LmCompatibilityLevel = 5)") {
         Start-ChangeRecord
         try {
+            # PleaseTweakWindows' "Improve network security" tweak sets the same level 5; change both together.
             Set-ItemProperty $lsaKey -Name LmCompatibilityLevel -Value 5 -Type DWord -ErrorAction Stop
             Write-Host "    LmCompatibilityLevel = 5" -ForegroundColor DarkGray
             $applied++
@@ -444,6 +448,7 @@ if (-not $sharesOff) {
     if (Confirm-Change "Turn off the hidden admin shares?") {
         Start-ChangeRecord
         try {
+            # PleaseTweakWindows' "Improve network security" tweak sets the same AutoShareWks 0, not AutoShareServer; change both together.
             Set-ItemProperty $lanmanKey -Name AutoShareWks -Value 0 -Type DWord -ErrorAction Stop
             Set-ItemProperty $lanmanKey -Name AutoShareServer -Value 0 -Type DWord -ErrorAction Stop
             Restart-Service LanmanServer -Force -ErrorAction Stop
