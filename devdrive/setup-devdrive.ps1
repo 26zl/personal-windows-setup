@@ -78,9 +78,7 @@ function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cya
 function Write-Detail([string]$Text) { Write-Host "    $Text" -ForegroundColor DarkGray }
 function Write-Note([string]$Text) { Write-Host "    $Text" -ForegroundColor Yellow }
 
-# ---------------------------------------------------------------------------------------------
 # Pure helpers (the tests load these on their own)
-# ---------------------------------------------------------------------------------------------
 
 function Select-DriveLetter {
     # The first preferred letter that is neither in use nor remembered for another volume.
@@ -208,9 +206,7 @@ function Get-BackupPath {
     '{0}\{1}-backup-{2:yyyyMMdd-HHmm}' -f $parent, $Source.Substring($cut + 1), $Stamp
 }
 
-# ---------------------------------------------------------------------------------------------
 # System queries
-# ---------------------------------------------------------------------------------------------
 
 function Get-UnavailableDriveLetter {
     # Letters in use, remembered by the mount manager, or mapped as network drives.
@@ -343,9 +339,7 @@ function Get-ForeignEntry {
         ForEach-Object { $_.Name })
 }
 
-# ---------------------------------------------------------------------------------------------
 # Changes (each asks ShouldProcess, so -WhatIf previews them)
-# ---------------------------------------------------------------------------------------------
 
 function New-SecuredDirectory {
     # Creates or re-secures $Path with a protected ACL: full control for $FullControl, read for $ReadOnly.
@@ -777,9 +771,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     $null = [DevDrive.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 }
 
-# ---------------------------------------------------------------------------------------------
 # Main
-# ---------------------------------------------------------------------------------------------
 
 function Invoke-DevDriveSetup {
     param(
