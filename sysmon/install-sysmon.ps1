@@ -67,13 +67,11 @@ if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
 $previousErrorAction = $ErrorActionPreference
 $ErrorActionPreference = 'Stop'
 
-function New-StagingDirectory {
-    # Admin-only folder under %SystemRoot%\Temp, so a non-elevated process cannot swap a
-    # verified file before it runs.
+function New-AdminOnlyDirectory {
+    # Owner Administrators, full control for Administrators and SYSTEM only, set as the folder is created.
     [CmdletBinding(SupportsShouldProcess)]
-    param()
-    $path = Join-Path $env:SystemRoot ('Temp\windows-setup-' + [guid]::NewGuid().ToString('N'))
-    if (-not $PSCmdlet.ShouldProcess($path, 'create admin-only staging folder')) { return $null }
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not $PSCmdlet.ShouldProcess($Path, 'create admin-only folder')) { return }
     $admins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
     $system = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
@@ -82,9 +80,35 @@ function New-StagingDirectory {
     foreach ($sid in $admins, $system) {
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
     }
-    if ($PSVersionTable.PSEdition -eq 'Core') { $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $path) }
-    else { $null = [System.IO.Directory]::CreateDirectory($path, $acl) }
+    if ($PSVersionTable.PSEdition -eq 'Core') { $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path) }
+    else { $null = [System.IO.Directory]::CreateDirectory($Path, $acl) }
+}
+
+function New-StagingDirectory {
+    # Admin-only folder under %SystemRoot%\Temp, so a non-elevated process cannot swap a
+    # verified file before it runs.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    $path = Join-Path $env:SystemRoot ('Temp\windows-setup-' + [guid]::NewGuid().ToString('N'))
+    if (-not $PSCmdlet.ShouldProcess($path, 'create admin-only staging folder')) { return }
+    New-AdminOnlyDirectory -Path $path
     $path
+}
+
+function Test-AdminOnlyDirectory {
+    # True for a real folder (not a link) that Administrators or SYSTEM own and no other account may change.
+    param([Parameter(Mandatory)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $trusted = 'S-1-5-32-544', 'S-1-5-18'
+    $acl = Get-Acl -LiteralPath $Path
+    if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $false }
+    # 0x50000000 adds GENERIC_ALL and GENERIC_WRITE, which inheritable entries can carry.
+    $change = [int][Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x50000000
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq 'Allow' -and $trusted -notcontains $rule.IdentityReference.Value -and ([int]$rule.FileSystemRights -band $change)) { return $false }
+    }
+    $true
 }
 
 $configSha256 = 'AF0648C0A496D874360A1DE584DEE224211C56F9152DDDC93E82479A4545A67B'
@@ -117,19 +141,21 @@ if ((Get-FileHash $stagedConfig -Algorithm SHA256).Hash -ne $configSha256) {
 }
 $null = [xml](Get-Content $stagedConfig -Raw)   # parse guard: fail here, not mid-install
 
-# The copy kept in %ProgramData%\Sysmon is for reference only; it is renamed into place so the
-# write never follows a link left at that name.
+# The copy kept in %ProgramData%\Sysmon is for reference only. A standard user may create that
+# folder first and swap it for a link, so the copy goes only into one no other account can change.
 $keptConfigDir = Split-Path $keptConfig
-$null = New-Item $keptConfigDir -ItemType Directory -Force
-if ((Get-Item -LiteralPath $keptConfigDir -Force).Attributes -band [IO.FileAttributes]::ReparsePoint) {
-    throw "$keptConfigDir is a junction or symbolic link - remove it and re-run"
-}
-$keptStaging = Join-Path $keptConfigDir ("sysmonconfig.{0}.staging" -f [guid]::NewGuid().ToString('N'))
-try {
-    Copy-Item -LiteralPath $stagedConfig -Destination $keptStaging
-    Move-Item -LiteralPath $keptStaging -Destination $keptConfig -Force
-} finally {
-    if (Test-Path -LiteralPath $keptStaging) { Remove-Item -LiteralPath $keptStaging -Force -ErrorAction SilentlyContinue }
+if (-not (Test-Path -LiteralPath $keptConfigDir)) { New-AdminOnlyDirectory -Path $keptConfigDir }
+if (Test-AdminOnlyDirectory -Path $keptConfigDir) {
+    # Renamed into place, so the write never follows a link left at that name.
+    $keptStaging = Join-Path $keptConfigDir ("sysmonconfig.{0}.staging" -f [guid]::NewGuid().ToString('N'))
+    try {
+        Copy-Item -LiteralPath $stagedConfig -Destination $keptStaging
+        Move-Item -LiteralPath $keptStaging -Destination $keptConfig -Force
+    } finally {
+        if (Test-Path -LiteralPath $keptStaging) { Remove-Item -LiteralPath $keptStaging -Force -ErrorAction SilentlyContinue }
+    }
+} else {
+    Write-Host "    reference copy not written: $keptConfigDir is a link or another account can change it - remove the folder and re-run (Sysmon itself is configured from the verified copy)" -ForegroundColor Yellow
 }
 
 # Built-in and standalone Sysmon use different service names.

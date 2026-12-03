@@ -65,7 +65,7 @@ $ErrorActionPreference = 'Continue'
 # Pins. The scripts this repo ships are checked against these when they are downloaded;
 # refresh them with Get-FileHash in the same commit as the file (CI checks they match).
 $RepoRaw            = "https://github.com/26zl/personal-windows-setup/raw/$RepoRef"
-$sysmonScriptSha256 = '451BCA9FE296457BB4C690E40ACBD70770AD6E80A8D4F35F893CEAE1F2A095AE'
+$sysmonScriptSha256 = '612F801B46BDDD694DAC01FE0CF821DE7D06535AF9C1605A20ADB8A333D03CC6'
 $hardenScriptSha256 = '678B41E7293BFB08DA62DC24327A8CA55B7E8AB39C369053BA0E97D3B198DF9E'
 $devDriveScriptSha256 = '23D1056156C1DAE074C9B32FBFEB3599B50FA128CE7E4E6C0075122DAD0D95F9'
 # Installers from the owner's other repos: one commit each, plus the file's SHA-256.

@@ -175,26 +175,6 @@ jobs:
             exit 1
           }
           Write-Host 'OK  nothing changed and nothing was written'
-      - name: Install Sysmon refuses a junction at %ProgramData%\Sysmon
-        shell: powershell
-        run: |
-          $ErrorActionPreference = 'Continue'
-          $dir = Join-Path $env:ProgramData 'Sysmon'
-          if (Test-Path -LiteralPath $dir) { Write-Host "::warning::$dir already exists on this runner; the junction check was not exercised"; exit 0 }
-          $target = Join-Path $env:RUNNER_TEMP 'sysmon-junction-target'
-          $null = New-Item -ItemType Directory -Path $target
-          $null = New-Item -ItemType Junction -Path $dir -Target $target
-          try {
-            $out = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\sysmon\install-sysmon.ps1 | Out-String
-            $code = $LASTEXITCODE
-            Write-Host $out
-            if ($code -eq 0 -or $out -notmatch 'junction or symbolic link') { Write-Host "::error::install-sysmon.ps1 did not refuse the junction (exit $code)"; exit 1 }
-            if (Get-ChildItem -LiteralPath $target -Force) { Write-Host '::error::files were written through the junction'; exit 1 }
-            Write-Host 'OK  refused the junction and wrote nothing through it'
-          } finally {
-            # rmdir without /s removes only the junction.
-            cmd.exe /c rmdir "$dir"
-          }
       - name: Install Sysmon for real, re-run it, and keep a larger log
         shell: powershell
         run: |
@@ -215,7 +195,39 @@ jobs:
           if ($left) { Write-Host "::error::staging folders left behind: $($left.Name -join ', ')"; exit 1 }
           $kept = Join-Path $env:ProgramData 'Sysmon\sysmonconfig-export.xml'
           if ((Get-FileHash -LiteralPath $kept -ErrorAction SilentlyContinue).Hash -ne (Get-FileHash .\sysmon\sysmonconfig-export.xml).Hash) { Write-Host "::error::no current copy of the config at $kept"; exit 1 }
+          $keptAcl = Get-Acl -LiteralPath (Split-Path $kept)
+          if ($keptAcl.GetOwner([Security.Principal.SecurityIdentifier]).Value -ne 'S-1-5-32-544' -or -not $keptAcl.AreAccessRulesProtected) { Write-Host "::error::$(Split-Path $kept) is not owned by Administrators with a protected ACL"; exit 1 }
           Write-Host "OK  $($svc.Name) running, log kept at $max bytes, no staging folder left"
+      - name: Install Sysmon keeps no reference copy where another account has control
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Continue'
+          $dir = Join-Path $env:ProgramData 'Sysmon'
+          $target = Join-Path $env:RUNNER_TEMP 'sysmon-junction-target'
+          $null = New-Item -ItemType Directory -Path $target
+          if (Test-Path -LiteralPath $dir) { Rename-Item -LiteralPath $dir -NewName 'Sysmon.kept' }
+          $users = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-545')
+          foreach ($case in 'a junction', 'a folder that Users own and may change') {
+            if ($case -eq 'a junction') {
+              $null = New-Item -ItemType Junction -Path $dir -Target $target
+            } else {
+              $null = New-Item -ItemType Directory -Path $dir
+              $acl = Get-Acl -LiteralPath $dir
+              $acl.SetOwner($users)
+              $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($users, 'Modify', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
+              Set-Acl -LiteralPath $dir -AclObject $acl
+            }
+            $out = powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\sysmon\install-sysmon.ps1 | Out-String
+            $code = $LASTEXITCODE
+            Write-Host $out
+            $written = @(Get-ChildItem -LiteralPath $target, $dir -Force -ErrorAction SilentlyContinue)
+            # rmdir without /s removes only the junction, not the folder it points to.
+            if ($case -eq 'a junction') { cmd.exe /c rmdir "$dir" } else { Remove-Item -LiteralPath $dir -Recurse -Force }
+            if ($code -ne 0 -or $out -notmatch 'reference copy not written') { Write-Host "::error::install-sysmon.ps1 did not skip the reference copy for $case (exit $code)"; exit 1 }
+            if ($written) { Write-Host "::error::files were written into ${case}: $($written.FullName -join ', ')"; exit 1 }
+          }
+          if (Test-Path -LiteralPath "$dir.kept") { Rename-Item -LiteralPath "$dir.kept" -NewName 'Sysmon' }
+          Write-Host 'OK  no reference copy through a junction or into a folder Users control, and each run still succeeded'
       - name: Create a Dev Drive for real, move a projects folder onto it, and re-run it
         shell: powershell
         run: |
