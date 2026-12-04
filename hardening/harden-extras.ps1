@@ -10,8 +10,10 @@
     ASR rules -> Block      Add-MpPreference -AttackSurfaceReductionRules_Ids <id>
                             -AttackSurfaceReductionRules_Actions Disabled, or put the id
                             back under ...\Windows Defender Exploit Guard\ASR\Rules
-    Defender exclusions     Add-MpPreference -ExclusionPath '<path>'
-    Quarantine retention    Set-MpPreference -QuarantinePurgeItemsAfterDelay <days>
+    Defender exclusions     Add-MpPreference -ExclusionPath, -ExclusionProcess or
+                            -ExclusionExtension '<value>', from the change record's list
+    Quarantine retention    Set-MpPreference -QuarantinePurgeItemsAfterDelay <days>, and
+                            PurgeItemsAfterDelay under Policies\...\Quarantine if it is set
     NetBIOS over TCP/IP     NetbiosOptions = 0 under NetBT\Parameters\Interfaces\*
     AutoPlay / AutoRun      remove NoDriveTypeAutoRun + NoAutorun under Policies\Explorer
     NTLMv2 only             remove LmCompatibilityLevel under Control\Lsa
@@ -62,6 +64,7 @@ $ErrorActionPreference = 'Continue'
 # gaming box with false positives, and PSExec/WMI (d1e49aac-8f56-4280-b9ba-993a6d77406c) breaks
 # Sysinternals and remote admin. Preview rules can change between Defender platform updates;
 # turn those off first if something legitimate gets blocked.
+# PleaseTweakWindows' "Attack Surface Reduction (ASR) rules" tweak sets these five to Block too; change both together.
 $asrTargets = [ordered]@{
     '56a863a9-875e-4185-98a7-b882c64b5ce5' = 'abuse of exploited vulnerable signed drivers'
     'c0033c00-d16d-4114-a5a0-dc9b3a7d2ceb' = 'copied or impersonated system tools [preview rule]'
@@ -71,6 +74,7 @@ $asrTargets = [ordered]@{
 }
 # Windows default. Defender deletes quarantined files (and the threat history with them) after
 # this many days, so a value well below it destroys the evidence before anyone looks at it.
+# 0 keeps them indefinitely, which is longer than the default, not shorter.
 $quarantineDefaultDays = 90
 $asrPolicyKey = 'HKLM:\SOFTWARE\Policies\Microsoft\Windows Defender\Windows Defender Exploit Guard\ASR\Rules'
 $netbtKey     = 'HKLM:\SYSTEM\CurrentControlSet\Services\NetBT\Parameters\Interfaces'
@@ -267,7 +271,7 @@ Write-Host "  --- current state ---" -ForegroundColor White
 if ($mp) {
     Write-Host ("  ASR rules below Block          : {0} of {1} targeted" -f $asrPending.Count, $asrTargets.Count) -ForegroundColor Gray
     Write-Host ("  Defender exclusions            : {0}" -f $(if ($exclTotal -eq 0) { 'none (good)' } else { "$exclTotal - unscanned, so review them" })) -ForegroundColor Gray
-    Write-Host ("  Quarantine kept for            : {0}" -f $(if ($null -eq $quarantineDays) { 'unknown' } elseif ($quarantineDays -ge $quarantineDefaultDays) { "$quarantineDays days (default or better)" } else { "$quarantineDays days - below the $quarantineDefaultDays-day default" })) -ForegroundColor Gray
+    Write-Host ("  Quarantine kept for            : {0}" -f $(if ($null -eq $quarantineDays) { 'unknown' } elseif ($quarantineDays -eq 0) { 'indefinitely (0 = never purged, good)' } elseif ($quarantineDays -ge $quarantineDefaultDays) { "$quarantineDays days (default or better)" } else { "$quarantineDays days - below the $quarantineDefaultDays-day default" })) -ForegroundColor Gray
 }
 $nbStaleNote = if ($nbStale.Count -gt 0) { " (+$($nbStale.Count) stale entr$(if ($nbStale.Count -eq 1) { 'y' } else { 'ies' }) from removed adapters)" } else { '' }
 Write-Host ("  NetBIOS over TCP/IP            : {0}{1}" -f $(if ($nbOn.Count -eq 0) { 'disabled on every live interface (good)' } else { "still on/DHCP-controlled on $($nbOn.Count) of $($nbLive.Count) live" }), $nbStaleNote) -ForegroundColor Gray
@@ -315,7 +319,7 @@ if ($mp -and $exclTotal -gt 0) {
     $exclPath    | ForEach-Object { Write-Host "    - path:      $_" -ForegroundColor DarkGray }
     $exclProcess | ForEach-Object { Write-Host "    - process:   $_" -ForegroundColor DarkGray }
     $exclExt     | ForEach-Object { Write-Host "    - extension: $_" -ForegroundColor DarkGray }
-    Write-Host "  Keep only the ones you can justify; the change record keeps the full list, and Add-MpPreference -ExclusionPath '<path>' re-adds one." -ForegroundColor DarkGray
+    Write-Host "  Keep only the ones you can justify; the change record keeps the full list, and Add-MpPreference -ExclusionPath, -ExclusionProcess or -ExclusionExtension re-adds one." -ForegroundColor DarkGray
     if (Confirm-Change "Remove all $exclTotal Defender exclusion(s)?") {
         Start-ChangeRecord
         try {
@@ -341,7 +345,7 @@ if ($mp -and $exclTotal -gt 0) {
     }
 }
 
-if ($mp -and $null -ne $quarantineDays -and $quarantineDays -lt $quarantineDefaultDays) {
+if ($mp -and $null -ne $quarantineDays -and $quarantineDays -gt 0 -and $quarantineDays -lt $quarantineDefaultDays) {
     $offered = $true
     Write-Host "  Defender deletes quarantined files after $quarantineDays day(s) instead of the $quarantineDefaultDays-day default." -ForegroundColor DarkGray
     Write-Host "  The file and the threat history go with it, so something noticed a week later cannot be looked at." -ForegroundColor DarkGray
@@ -384,6 +388,7 @@ if ($nbOn.Count -gt 0) {
     # adapter is ever reinstalled into the same interface key.
     if (Confirm-Change "Disable NetBIOS on $($nbLive.Count) live interface(s)$nbStaleNote?") {
         Start-ChangeRecord
+        # PleaseTweakWindows' "Improve network security" tweak sets the same NetbiosOptions 2; change both together.
         foreach ($iface in $nbIfaces) {
             try { Set-ItemProperty $iface.PSPath -Name NetbiosOptions -Value 2 -Type DWord -ErrorAction Stop }
             catch { Write-Host "    $($iface.PSChildName): $($_.Exception.Message)" -ForegroundColor Yellow }
@@ -405,6 +410,7 @@ if (-not $autoRunOff) {
             # New-Item -Force on an EXISTING registry key recreates it and deletes
             # every value in it, so only create the key when it is actually missing.
             if (-not (Test-Path $explorerKey)) { $null = New-Item $explorerKey -Force }
+            # PleaseTweakWindows' "Disable AutoPlay and AutoRun" tweak sets the same two values; change both together.
             Set-ItemProperty $explorerKey -Name NoDriveTypeAutoRun -Value 255 -Type DWord -ErrorAction Stop
             Set-ItemProperty $explorerKey -Name NoAutorun -Value 1 -Type DWord -ErrorAction Stop
             Write-Host "    AutoPlay/AutoRun disabled by policy" -ForegroundColor DarkGray
@@ -423,6 +429,7 @@ if ($null -eq $lmLevel -or $lmLevel -lt 5) {
     if (Confirm-Change "Restrict NTLM to v2 only? (LmCompatibilityLevel = 5)") {
         Start-ChangeRecord
         try {
+            # PleaseTweakWindows' "Improve network security" tweak sets the same level 5; change both together.
             Set-ItemProperty $lsaKey -Name LmCompatibilityLevel -Value 5 -Type DWord -ErrorAction Stop
             Write-Host "    LmCompatibilityLevel = 5" -ForegroundColor DarkGray
             $applied++
@@ -441,6 +448,7 @@ if (-not $sharesOff) {
     if (Confirm-Change "Turn off the hidden admin shares?") {
         Start-ChangeRecord
         try {
+            # PleaseTweakWindows' "Improve network security" tweak sets the same AutoShareWks 0, not AutoShareServer; change both together.
             Set-ItemProperty $lanmanKey -Name AutoShareWks -Value 0 -Type DWord -ErrorAction Stop
             Set-ItemProperty $lanmanKey -Name AutoShareServer -Value 0 -Type DWord -ErrorAction Stop
             Restart-Service LanmanServer -Force -ErrorAction Stop

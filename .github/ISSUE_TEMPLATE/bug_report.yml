@@ -15,6 +15,7 @@ body:
         - healthcheck/health-check.ps1
         - hardening/harden-extras.ps1
         - sysmon/install-sysmon.ps1
+        - devdrive/setup-devdrive.ps1
     validations:
       required: true
   - type: input

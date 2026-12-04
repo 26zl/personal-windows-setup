@@ -67,13 +67,11 @@ if (-not ([Security.Principal.WindowsPrincipal]$identity).IsInRole(
 $previousErrorAction = $ErrorActionPreference
 $ErrorActionPreference = 'Stop'
 
-function New-StagingDirectory {
-    # Admin-only folder under %SystemRoot%\Temp, so a non-elevated process cannot swap a
-    # verified file before it runs.
+function New-AdminOnlyDirectory {
+    # Owner Administrators, full control for Administrators and SYSTEM only, set as the folder is created.
     [CmdletBinding(SupportsShouldProcess)]
-    param()
-    $path = Join-Path $env:SystemRoot ('Temp\windows-setup-' + [guid]::NewGuid().ToString('N'))
-    if (-not $PSCmdlet.ShouldProcess($path, 'create admin-only staging folder')) { return $null }
+    param([Parameter(Mandatory)][string]$Path)
+    if (-not $PSCmdlet.ShouldProcess($Path, 'create admin-only folder')) { return }
     $admins = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-32-544')
     $system = New-Object System.Security.Principal.SecurityIdentifier('S-1-5-18')
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
@@ -82,44 +80,82 @@ function New-StagingDirectory {
     foreach ($sid in $admins, $system) {
         $acl.AddAccessRule((New-Object System.Security.AccessControl.FileSystemAccessRule($sid, 'FullControl', 'ContainerInherit, ObjectInherit', 'None', 'Allow')))
     }
-    if ($PSVersionTable.PSEdition -eq 'Core') { $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $path) }
-    else { $null = [System.IO.Directory]::CreateDirectory($path, $acl) }
+    if ($PSVersionTable.PSEdition -eq 'Core') { $null = [System.IO.FileSystemAclExtensions]::CreateDirectory($acl, $Path) }
+    else { $null = [System.IO.Directory]::CreateDirectory($Path, $acl) }
+}
+
+function New-StagingDirectory {
+    # Admin-only folder under %SystemRoot%\Temp, so a non-elevated process cannot swap a
+    # verified file before it runs.
+    [CmdletBinding(SupportsShouldProcess)]
+    param()
+    $path = Join-Path $env:SystemRoot ('Temp\windows-setup-' + [guid]::NewGuid().ToString('N'))
+    if (-not $PSCmdlet.ShouldProcess($path, 'create admin-only staging folder')) { return }
+    New-AdminOnlyDirectory -Path $path
     $path
+}
+
+function Test-AdminOnlyDirectory {
+    # True for a real folder (not a link) that Administrators or SYSTEM own and no other account may change.
+    param([Parameter(Mandatory)][string]$Path)
+    $item = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $item -or -not $item.PSIsContainer -or ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    $trusted = 'S-1-5-32-544', 'S-1-5-18'
+    $acl = Get-Acl -LiteralPath $Path
+    if ($trusted -notcontains $acl.GetOwner([Security.Principal.SecurityIdentifier]).Value) { return $false }
+    # 0x50000000 adds GENERIC_ALL and GENERIC_WRITE, which inheritable entries can carry.
+    $change = [int][Security.AccessControl.FileSystemRights]'Write, Delete, DeleteSubdirectoriesAndFiles, ChangePermissions, TakeOwnership' -bor 0x50000000
+    foreach ($rule in $acl.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier])) {
+        if ($rule.AccessControlType -eq 'Allow' -and $trusted -notcontains $rule.IdentityReference.Value -and ([int]$rule.FileSystemRights -band $change)) { return $false }
+    }
+    $true
 }
 
 $configSha256 = 'AF0648C0A496D874360A1DE584DEE224211C56F9152DDDC93E82479A4545A67B'
 $configUrl    = "https://github.com/26zl/personal-windows-setup/raw/$RepoRef/sysmon/sysmonconfig-export.xml"
-$stagedConfig = Join-Path $env:ProgramData 'Sysmon\sysmonconfig-export.xml'
+$keptConfig   = Join-Path $env:ProgramData 'Sysmon\sysmonconfig-export.xml'
 $logChannel   = 'Microsoft-Windows-Sysmon/Operational'
 # Minimum log size: about a week at roughly 150 MB a day; 30 days needs 4-5 GB. The script
 # only ever raises the size, so a larger value set by hand survives a re-run:
 #   wevtutil sl Microsoft-Windows-Sysmon/Operational /ms:4294967296
 $logMaxBytes  = 1GB
+$configStaging = $null
 
 try {
 
-# Verify in a unique staging file before replacing the kept copy, so a failed run never
-# leaves an unverified file at the path a later run trusts and reloads.
+# Verified and applied from a fresh admin-only folder: a %ProgramData%\Sysmon created in advance by a
+# standard user stays writable by that user, who could swap the file between the check and sysmon.
 Write-Host "==> Sysmon config" -ForegroundColor Cyan
-$configDir = Split-Path $stagedConfig
-$null = New-Item $configDir -ItemType Directory -Force
-$stagingConfig = Join-Path $configDir ("sysmonconfig.{0}.staging" -f [guid]::NewGuid().ToString('N'))
-try {
-    $localConfig = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'sysmonconfig-export.xml' } else { $null }
-    if ($localConfig -and (Test-Path $localConfig)) {
-        Copy-Item $localConfig $stagingConfig -Force
-        Write-Host "    using repo copy: $localConfig" -ForegroundColor DarkGray
-    } else {
-        Invoke-WebRequest $configUrl -OutFile $stagingConfig -UseBasicParsing -TimeoutSec 300
-        Write-Host "    downloaded from repo" -ForegroundColor DarkGray
+$configStaging = New-StagingDirectory
+$stagedConfig = Join-Path $configStaging 'sysmonconfig-export.xml'
+$localConfig = if ($PSScriptRoot) { Join-Path $PSScriptRoot 'sysmonconfig-export.xml' } else { $null }
+if ($localConfig -and (Test-Path $localConfig)) {
+    Copy-Item $localConfig $stagedConfig -Force
+    Write-Host "    using repo copy: $localConfig" -ForegroundColor DarkGray
+} else {
+    Invoke-WebRequest $configUrl -OutFile $stagedConfig -UseBasicParsing -TimeoutSec 300
+    Write-Host "    downloaded from repo" -ForegroundColor DarkGray
+}
+if ((Get-FileHash $stagedConfig -Algorithm SHA256).Hash -ne $configSha256) {
+    throw 'config SHA256 mismatch - refresh $configSha256 if you replaced the config on purpose'
+}
+$null = [xml](Get-Content $stagedConfig -Raw)   # parse guard: fail here, not mid-install
+
+# The copy kept in %ProgramData%\Sysmon is for reference only. A standard user may create that
+# folder first and swap it for a link, so the copy goes only into one no other account can change.
+$keptConfigDir = Split-Path $keptConfig
+if (-not (Test-Path -LiteralPath $keptConfigDir)) { New-AdminOnlyDirectory -Path $keptConfigDir }
+if (Test-AdminOnlyDirectory -Path $keptConfigDir) {
+    # Renamed into place, so the write never follows a link left at that name.
+    $keptStaging = Join-Path $keptConfigDir ("sysmonconfig.{0}.staging" -f [guid]::NewGuid().ToString('N'))
+    try {
+        Copy-Item -LiteralPath $stagedConfig -Destination $keptStaging
+        Move-Item -LiteralPath $keptStaging -Destination $keptConfig -Force
+    } finally {
+        if (Test-Path -LiteralPath $keptStaging) { Remove-Item -LiteralPath $keptStaging -Force -ErrorAction SilentlyContinue }
     }
-    if ((Get-FileHash $stagingConfig -Algorithm SHA256).Hash -ne $configSha256) {
-        throw 'config SHA256 mismatch - refresh $configSha256 if you replaced the config on purpose'
-    }
-    $null = [xml](Get-Content $stagingConfig -Raw)   # parse guard: fail here, not mid-install
-    Move-Item $stagingConfig $stagedConfig -Force
-} finally {
-    if (Test-Path $stagingConfig) { Remove-Item $stagingConfig -Force -ErrorAction SilentlyContinue }
+} else {
+    Write-Host "    reference copy not written: $keptConfigDir is a link or another account can change it - remove the folder and re-run (Sysmon itself is configured from the verified copy)" -ForegroundColor Yellow
 }
 
 # Built-in and standalone Sysmon use different service names.
@@ -213,5 +249,6 @@ if ($svcOk -and $drvOk -and $chanOk) {
     Write-Host "Sysmon setup failed: $($_.Exception.Message)" -ForegroundColor Red
     throw
 } finally {
+    if ($configStaging) { Remove-Item -LiteralPath $configStaging -Recurse -Force -ErrorAction SilentlyContinue }
     $ErrorActionPreference = $previousErrorAction
 }

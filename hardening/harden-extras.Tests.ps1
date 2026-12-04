@@ -110,3 +110,23 @@ Describe 'Confirmation contract' {
         Confirm-Change 'Change it?' | Should -BeFalse
     }
 }
+
+Describe 'Quarantine retention' {
+    It 'offers the 90-day default only for a shorter retention, never for 0, which keeps items indefinitely' {
+        $set = $script:HardenAst.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.CommandAst] -and $n.GetCommandName() -eq 'Set-MpPreference' -and
+                $n.Extent.Text -match 'QuarantinePurgeItemsAfterDelay' }, $true) | Select-Object -First 1
+        $offer = $null
+        for ($p = $set.Parent; $p; $p = $p.Parent) {
+            if ($p -is [System.Management.Automation.Language.IfStatementAst] -and $p.Clauses[0].Item1.Extent.Text -match '\$quarantineDays\b') {
+                $offer = $p.Clauses[0].Item1
+            }
+        }
+        $offer | Should -Not -BeNullOrEmpty
+        $condition = [scriptblock]::Create('param($mp, $quarantineDays, $quarantineDefaultDays) ' + $offer.Extent.Text)
+        foreach ($case in @(@{ Days = 0; Offered = $false }, @{ Days = 7; Offered = $true }, @{ Days = 89; Offered = $true },
+                @{ Days = 90; Offered = $false }, @{ Days = $null; Offered = $false })) {
+            [bool](& $condition $true $case.Days 90) | Should -Be $case.Offered -Because "QuarantinePurgeItemsAfterDelay is $($case.Days)"
+        }
+    }
+}

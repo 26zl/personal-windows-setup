@@ -87,4 +87,14 @@ Describe 'Downloads' {
         $script:SetupRaw | Should -Match 'sha256sum -c -'
         $script:SetupRaw | Should -Not -Match 'releases/download/stable/'
     }
+
+    It 'gives the WSL Neovim script to root''s bash on stdin, not as a file' {
+        # A script file in the user's %TEMP% could be swapped by an unelevated process before root runs it.
+        $wsl = @($script:SetupCommands | Where-Object { $_.GetCommandName() -eq 'wsl.exe' -and @($_.CommandElements.Extent.Text) -contains 'bash' })
+        $wsl.Count | Should -Be 1
+        (@($wsl[0].CommandElements | ForEach-Object { $_.Extent.Text }) -join ' ') | Should -Be 'wsl.exe -d Debian -u root -- bash -s'
+        $wsl[0].Parent.PipelineElements[0].Extent.Text | Should -Be '"$wslScript`n"'
+        # Piped text ends in a line break bash would run as a command if exit and its newline did not come first.
+        $script:SetupRaw | Should -Match "\n\} </dev/null\nexit\n'@"
+    }
 }

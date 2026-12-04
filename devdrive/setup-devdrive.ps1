@@ -25,7 +25,8 @@
        on the Desktop. -MoveProjectsFrom copies an existing folder there without node_modules,
        checks the copy file by file and per git repository, renames the original to
        <name>-backup-<date> (in %USERPROFILE%, or beside the folder when that is on another
-       drive) and leaves a link at the old path, hidden when it is on the Desktop.
+       drive) and leaves a link at the old path, hidden when it is on the Desktop. It stops
+       before copying when <ProjectsFolder> holds anything the original does not have.
 
   It does not change Defender. Performance mode (asynchronous scanning on trusted Dev Drives)
   is reported, not switched: hardening baselines often turn it off on purpose.
@@ -77,9 +78,7 @@ function Write-Step([string]$Text) { Write-Host "==> $Text" -ForegroundColor Cya
 function Write-Detail([string]$Text) { Write-Host "    $Text" -ForegroundColor DarkGray }
 function Write-Note([string]$Text) { Write-Host "    $Text" -ForegroundColor Yellow }
 
-# ---------------------------------------------------------------------------------------------
 # Pure helpers (the tests load these on their own)
-# ---------------------------------------------------------------------------------------------
 
 function Select-DriveLetter {
     # The first preferred letter that is neither in use nor remembered for another volume.
@@ -207,9 +206,7 @@ function Get-BackupPath {
     '{0}\{1}-backup-{2:yyyyMMdd-HHmm}' -f $parent, $Source.Substring($cut + 1), $Stamp
 }
 
-# ---------------------------------------------------------------------------------------------
 # System queries
-# ---------------------------------------------------------------------------------------------
 
 function Get-UnavailableDriveLetter {
     # Letters in use, remembered by the mount manager, or mapped as network drives.
@@ -333,18 +330,37 @@ function Get-GitSnapshot {
     $result
 }
 
-# ---------------------------------------------------------------------------------------------
+function Get-ForeignEntry {
+    # Names directly in $Destination that $Source lacks; robocopy /MIR deletes them, except node_modules, which it skips.
+    param([string]$Source, [string]$Destination)
+    if (-not (Test-Path -LiteralPath $Destination -PathType Container)) { return @() }
+    @(Get-ChildItem -LiteralPath $Destination -Force -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -ne 'node_modules' -and -not (Test-Path -LiteralPath (Join-Path $Source $_.Name)) } |
+        ForEach-Object { $_.Name })
+}
+
+function Test-OwnVhdFolder {
+    # True for a real folder, not a drive root or a link, that holds nothing but virtual disks, so an
+    # inheritable ACL meant for the VHDX reaches nothing else.
+    param([string]$Path)
+    $folder = Get-Item -LiteralPath $Path -Force -ErrorAction SilentlyContinue
+    if (-not $folder -or -not $folder.PSIsContainer -or -not $folder.Parent -or ($folder.Attributes -band [IO.FileAttributes]::ReparsePoint)) { return $false }
+    try { $entries = @(Get-ChildItem -LiteralPath $Path -Force -ErrorAction Stop) } catch { return $false }
+    -not @($entries | Where-Object { $_.PSIsContainer -or $_.Extension -notmatch '^\.a?vhdx?$' })
+}
+
 # Changes (each asks ShouldProcess, so -WhatIf previews them)
-# ---------------------------------------------------------------------------------------------
 
 function New-SecuredDirectory {
     # Creates or re-secures $Path with a protected ACL: full control for $FullControl, read for $ReadOnly.
+    # -Exact also removes entries for any other account and extra rights of the listed ones.
     [CmdletBinding(SupportsShouldProcess)]
     param(
         [string]$Path,
         [Security.Principal.SecurityIdentifier]$Owner,
         [Security.Principal.SecurityIdentifier[]]$FullControl,
-        [Security.Principal.SecurityIdentifier[]]$ReadOnly = @()
+        [Security.Principal.SecurityIdentifier[]]$ReadOnly = @(),
+        [switch]$Exact
     )
     $acl = New-Object System.Security.AccessControl.DirectorySecurity
     $acl.SetAccessRuleProtection($true, $false)
@@ -365,7 +381,17 @@ function New-SecuredDirectory {
         $ok = $current.AreAccessRulesProtected -and $current.GetOwner([Security.Principal.SecurityIdentifier]) -eq $Owner
         foreach ($sid in $FullControl) { if (-not (& $has $sid 'FullControl')) { $ok = $false } }
         foreach ($sid in $ReadOnly) { if (-not (& $has $sid 'ReadAndExecute')) { $ok = $false } }
+        if ($Exact) {
+            $key = { '{0}|{1}|{2}|{3}|{4}' -f $_.IdentityReference, [int]$_.FileSystemRights, $_.InheritanceFlags, $_.PropagationFlags, $_.AccessControlType }
+            $want = @($acl.GetAccessRules($true, $false, [Security.Principal.SecurityIdentifier]) | ForEach-Object $key | Sort-Object) -join ';'
+            $now = @($current.GetAccessRules($true, $true, [Security.Principal.SecurityIdentifier]) | ForEach-Object $key | Sort-Object) -join ';'
+            if ($now -ne $want) { $ok = $false }
+        }
         if ($ok) { return }
+        if ($Exact) {
+            if ($PSCmdlet.ShouldProcess($Path, 'restrict access to the listed accounts only')) { Set-Acl -LiteralPath $Path -AclObject $acl }
+            return
+        }
         foreach ($rule in $rules) {
             if (@($FullControl) -notcontains $rule.IdentityReference -and @($ReadOnly) -notcontains $rule.IdentityReference) { $acl.AddAccessRule($rule) }
         }
@@ -463,7 +489,8 @@ function Register-DevDriveAttachTask {
     # Windows forgets attached VHDX files at shutdown; this attaches it again at every boot.
     [CmdletBinding(SupportsShouldProcess)]
     param([string]$Path)
-    $command = "`$p = '$Path'; if (-not (Get-DiskImage -ImagePath `$p).Attached) { Mount-DiskImage -ImagePath `$p | Out-Null }"
+    # A reused VHDX path is not validated, so a quote in it must not end the string in a command run as SYSTEM.
+    $command = "`$p = '$([System.Management.Automation.Language.CodeGeneration]::EscapeSingleQuotedStringContent($Path))'; if (-not (Get-DiskImage -ImagePath `$p).Attached) { Mount-DiskImage -ImagePath `$p | Out-Null }"
     $arguments = "-NoProfile -NonInteractive -WindowStyle Hidden -Command `"$command`""
     $existing = Get-ScheduledTask -TaskPath $TaskPath -TaskName $TaskName -ErrorAction SilentlyContinue
     if ($existing -and @($existing.Actions).Count -eq 1 -and $existing.Actions[0].Arguments -eq $arguments -and $existing.Principal.UserId -match 'SYSTEM|S-1-5-18') {
@@ -668,6 +695,9 @@ function Move-ProjectFolder {
     if (-not $item.Parent) { throw "$Source is the root of a drive; move a folder instead" }
     $backup = Get-BackupPath -Source $item.FullName -UserProfile $env:USERPROFILE -Stamp (Get-Date)
     if (-not $PSCmdlet.ShouldProcess($Source, "copy to $Destination, check it, rename the original to $backup and leave a link")) { return }
+    # The copy mirrors $Source, so work that exists only on the Dev Drive would be deleted.
+    $foreign = @(Get-ForeignEntry -Source $item.FullName -Destination $Destination)
+    if ($foreign.Count) { throw "$Destination holds entries that $Source does not have, and the copy would delete them: $($foreign -join ', '). Move them out of $Destination and run this again; nothing was copied." }
 
     Write-Detail "copying $Source to $Destination (node_modules is left out; reinstall it from the lockfile)"
     $output = & robocopy.exe $Source $Destination /MIR /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /MT:16 /NP /NFL /NDL 2>&1
@@ -763,9 +793,7 @@ public static extern IntPtr SendMessageTimeout(IntPtr hWnd, uint Msg, UIntPtr wP
     $null = [DevDrive.NativeMethods]::SendMessageTimeout([IntPtr]0xffff, 0x1A, [UIntPtr]::Zero, 'Environment', 2, 5000, [ref]$result)
 }
 
-# ---------------------------------------------------------------------------------------------
 # Main
-# ---------------------------------------------------------------------------------------------
 
 function Invoke-DevDriveSetup {
     param(
@@ -827,6 +855,13 @@ function Invoke-DevDriveSetup {
 
     if ($isAdmin -and (Get-Volume -DriveLetter $letter -ErrorAction SilentlyContinue)) { Set-DevDriveTrust -Letter $letter }
     if ($vhd) {
+        # The SYSTEM task attaches whatever VHDX sits in this folder, so a reused one gets the same ACL as a new one.
+        $vhdFolder = Split-Path -Parent $vhd
+        if (Test-OwnVhdFolder -Path $vhdFolder) {
+            New-SecuredDirectory -Path $vhdFolder -Owner $AdminsSid -FullControl @($AdminsSid, $SystemSid) -ReadOnly @($UsersSid) -Exact
+        } elseif (Test-Path -LiteralPath $vhdFolder) {
+            Write-Note "$vhdFolder also holds other files or is a link, so it keeps its current access: make sure only administrators can change it"
+        }
         Write-Step 'Attach at startup'
         Register-DevDriveAttachTask -Path $vhd
     }

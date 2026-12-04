@@ -65,9 +65,9 @@ $ErrorActionPreference = 'Continue'
 # Pins. The scripts this repo ships are checked against these when they are downloaded;
 # refresh them with Get-FileHash in the same commit as the file (CI checks they match).
 $RepoRaw            = "https://github.com/26zl/personal-windows-setup/raw/$RepoRef"
-$sysmonScriptSha256 = 'B4428769F1614E02AF08EEB7EB32AC2BD065EF9811021525C6591D05470BD4EB'
-$hardenScriptSha256 = '6AC18B73FE15EF041A9CE584D505E441AD07B5B639A996693CF90D642ED3D31D'
-$devDriveScriptSha256 = 'F18313CF12D738938F041746161A8156668BFC4B69D158DAB7398809A7A92D5B'
+$sysmonScriptSha256 = '612F801B46BDDD694DAC01FE0CF821DE7D06535AF9C1605A20ADB8A333D03CC6'
+$hardenScriptSha256 = 'BAB8769CC69F084649131B8F96417BBFE54DFE1B3AAAE38989F37BDB11EFDC61'
+$devDriveScriptSha256 = 'C31F20BC8A572F494939BE34EBAA4BF52644BE4DD20D090B6D1263E61F045EA5'
 # Installers from the owner's other repos: one commit each, plus the file's SHA-256.
 $nvimInstallerCommit = '55ea8ac1ceb2b0a977243a5f190911a6b1015178'
 $nvimInstallerSha256 = '3BA806439D39B7819A4C34FD298D0119FD932A32BD38F81C8985FFC7DBA2E2B1'
@@ -328,7 +328,7 @@ $winget = @(
     'GoLang.Go'
     'Rustlang.Rustup'
     'EclipseAdoptium.Temurin.21.JDK'  # Java 21 LTS
-    'Microsoft.DotNet.SDK.8'
+    'Microsoft.DotNet.SDK.10'         # .NET 10 LTS
     'RubyInstallerTeam.Ruby.3.4'      # Ruby 3.4
 
     # native build toolchains (C/C++, Rust MSVC, native node/python modules)
@@ -817,8 +817,8 @@ if (-not (Get-Command git -ErrorAction SilentlyContinue)) {
     Write-Host "    skipped Neovim config" -ForegroundColor DarkGray
     Write-Event 'SKIP' 'Neovim config skipped'
 }
-# Same config in WSL Debian (opt in): official Neovim tarball + deps + clone, run as root
-# via a temp /mnt script to avoid wsl.exe arg-quoting issues.
+# Same config in WSL Debian (opt in): official Neovim tarball + deps + clone, run as root by a bash
+# that reads the script on stdin, so no user-writable file sits between writing and running it.
 $wslReady = $false
 try { wsl.exe -d Debian -u root -- true 2>$null; $wslReady = ($LASTEXITCODE -eq 0) } catch { $wslReady = $false }
 if (-not $wslReady) {
@@ -826,6 +826,7 @@ if (-not $wslReady) {
     Write-Event 'INFO' 'Neovim/WSL skipped - Debian not ready this run'
 } elseif (Confirm-Step 'NeovimWsl' "Set up the same Neovim in WSL Debian too?") {
     $wslScript = @'
+{
 set -e
 trap 'rm -f /tmp/nvim.tar.gz' EXIT
 export DEBIAN_FRONTEND=noninteractive
@@ -845,11 +846,15 @@ if [ -n "$u" ] && [ ! -f "$h/.config/nvim/init.lua" ]; then
   runuser -u "$u" -- git clone https://github.com/26zl/nvim "$h/.config/nvim"
 fi
 echo "WSL_NVIM_DONE $(nvim --version | head -1)"
+} </dev/null
+exit
 '@ -replace "`r`n", "`n" -replace 'NVIM_TARBALL_VERSION', $nvimTarballVersion -replace 'NVIM_TARBALL_SHA256', $nvimTarballSha256
-    $wslSh = Join-Path $env:TEMP 'wsl-nvim-setup.sh'
-    [IO.File]::WriteAllText($wslSh, $wslScript, (New-Object Text.UTF8Encoding($false)))
-    $wslPath = '/mnt/' + $wslSh.Substring(0,1).ToLower() + ($wslSh.Substring(2) -replace '\\','/')
-    wsl.exe -d Debian -u root -- bash $wslPath
+    # The braces make bash read the whole script before running it and keep stdin from its commands;
+    # the newline after exit ends bash before the line break PowerShell appends to piped text.
+    & {
+        $OutputEncoding = New-Object Text.UTF8Encoding($false)
+        "$wslScript`n" | wsl.exe -d Debian -u root -- bash -s
+    }
     if ($LASTEXITCODE -eq 0) {
         Write-Host "    Neovim set up in WSL Debian (run 'nvim' inside WSL; plugins install on first launch)" -ForegroundColor DarkGray
         Write-Event 'OK' 'Neovim installed + configured in WSL Debian'
@@ -858,7 +863,6 @@ echo "WSL_NVIM_DONE $(nvim --version | head -1)"
         Write-Event 'FAIL' "Neovim/WSL setup (exit $LASTEXITCODE)"
         $Failed.Add('Neovim (WSL)')
     }
-    Remove-Item $wslSh -ErrorAction SilentlyContinue
 } else {
     Write-Host "    skipped WSL Neovim setup" -ForegroundColor DarkGray
     Write-Event 'SKIP' 'Neovim/WSL skipped by user'
