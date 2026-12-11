@@ -343,9 +343,8 @@ $winget = @(
     'astral-sh.uv'                    # fast Python package/project manager
     'Devolutions.UniGetUI'           # GUI for winget/scoop/choco/pip/npm (formerly WingetUI)
 
-    # containers / virtualization / database / api
+    # containers / database / api
     'Docker.DockerDesktop'
-    'Oracle.VirtualBox'
     'DBeaver.DBeaver.Community'
     'Bruno.Bruno'
 
@@ -356,7 +355,7 @@ $winget = @(
 
     # sysadmin / networking
     'Microsoft.PowerToys'
-    'Microsoft.Sysinternals.Suite'
+    # Sysinternals Suite is a Store app - see the Store apps section
     'WinSCP.WinSCP'
     'PuTTY.PuTTY'
     'Mobatek.MobaXterm'
@@ -631,6 +630,8 @@ if (Confirm-Step 'DevDrive' "Create a Dev Drive (150 GB ReFS VHDX that grows as 
 Write-Host "`n=== Store apps ===" -ForegroundColor Magenta
 Install-App '9P7GGFL7DX57' 'msstore'   # Harden System Security
 Install-App '9MSMLRH6LZF3' 'msstore'   # Windows Notepad
+# winget's Microsoft.Sysinternals.Suite pins the hash of a URL whose zip Microsoft replaces at every release, so it stops upgrading.
+Install-App '9P7KNL5RWT25' 'msstore'   # Sysinternals Suite
 # AppControl Manager (same author): Install-App '9PNG1JDDTGP8' 'msstore'
 
 # Microsoft 365 Personal/Family: Microsoft's click-to-run bootstrapper, fetched at run time and run only
@@ -699,9 +700,8 @@ foreach ($id in $portables.Keys) {
     $lnk.Save()
     Write-Host "    $name -> Desktop" -ForegroundColor DarkGray
 }
-# Sysinternals
-$sysDir = Get-ChildItem $pkgRoot -Directory -ErrorAction SilentlyContinue |
-          Where-Object Name -like 'Microsoft.Sysinternals.Suite*' | Select-Object -First 1
+# Sysinternals: the Store app's alias folder holds one launcher per tool.
+$sysDir = Get-Item (Join-Path $env:LOCALAPPDATA 'Microsoft\WindowsApps\Microsoft.SysinternalsSuite_8wekyb3d8bbwe') -ErrorAction SilentlyContinue
 if ($sysDir -and (Test-WhatIf "Desktop shortcut Sysinternals.lnk -> $($sysDir.FullName)")) {
 } elseif ($sysDir) {
     $lnk = $shell.CreateShortcut((Join-Path $desktop 'Sysinternals.lnk'))
@@ -1054,7 +1054,7 @@ if ($scanState) {
     Write-Host "    ImageHealthState: $scanState" -ForegroundColor DarkGray
 }
 if (-not $scanReported) {
-    $dismScan = dism.exe /online /cleanup-image /scanhealth 2>&1 | Out-String
+    $dismScan = dism.exe /online /cleanup-image /scanhealth /norestart 2>&1 | Out-String
     $scanExit = $LASTEXITCODE
     ($dismScan -split "`r?`n" | Where-Object { $_ -match '\S' } | Select-Object -Last 2) |
         ForEach-Object { Write-Host "    $($_.Trim())" -ForegroundColor DarkGray }
@@ -1067,7 +1067,7 @@ if ($storeHealthy) {
     Write-Event 'OK' 'ScanHealth - no corruption'
 } else {
     Write-Host "==> corruption indicated - DISM /RestoreHealth (may download from Windows Update)" -ForegroundColor Cyan
-    dism.exe /online /cleanup-image /restorehealth
+    dism.exe /online /cleanup-image /restorehealth /norestart
     if ($LASTEXITCODE -eq 0) {
         Write-Host "    component store repaired" -ForegroundColor DarkGray
         Write-Event 'OK' 'DISM RestoreHealth succeeded'
@@ -1256,7 +1256,7 @@ if (Confirm-Step 'DiskCleanup' "Run disk cleanup now?") {
     $freeBefore = (Get-CimInstance Win32_LogicalDisk -Filter "DeviceID='$env:SystemDrive'").FreeSpace
     # 1) component store: drop superseded update payloads
     Write-Host "==> DISM /StartComponentCleanup" -ForegroundColor Cyan
-    dism.exe /online /cleanup-image /startcomponentcleanup | Out-Null
+    dism.exe /online /cleanup-image /startcomponentcleanup /norestart | Out-Null
     if ($LASTEXITCODE -ne 0) { Write-Host "    component cleanup exit $LASTEXITCODE (continuing)" -ForegroundColor DarkGray }
     # 2) Windows Update download cache
     Write-Host "==> Windows Update cache" -ForegroundColor Cyan
