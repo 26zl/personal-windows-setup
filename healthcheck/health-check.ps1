@@ -2751,8 +2751,10 @@ function Test-StorageHealth {
         Add-Skip -Message 'Component store (WinSxS): dism /AnalyzeComponentStore requires administrator.'
     } else {
         try {
-            $dismRaw = (& dism.exe /Online /Cleanup-Image /AnalyzeComponentStore 2>&1 | Out-String)
-            if ($LASTEXITCODE -ne 0) {
+            # /NoRestart: with a restart pending, DISM otherwise waits at a "restart now? (Y/N)" prompt that the captured output hides.
+            $dismRaw = (& dism.exe /Online /Cleanup-Image /AnalyzeComponentStore /NoRestart 2>&1 | Out-String)
+            # 3010 is success with a restart pending.
+            if ($LASTEXITCODE -notin 0, 3010) {
                 Add-Skip -Message "Component store (WinSxS): dism exited with code $LASTEXITCODE."
             } else {
                 # Size is kept as the raw text DISM printed, so no number parsing can

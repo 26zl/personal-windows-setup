@@ -22,7 +22,8 @@
   the README's supply-chain section lists every change from upstream. Limitations:
     - Requires Sysmon 14 or later: schemaversion 4.81 (needed for FileDeleteDetected)
       makes an older Sysmon refuse the file instead of silently dropping that group.
-    - Include rules are drive-relative, so detection works with Windows on any drive.
+    - Include rules match ":\<path>" with "contains", so detection works with Windows on
+      any drive. "begin with" compares against the full path and needs the drive letter.
       The 153 upstream exclude rules still name C:\ and only cost noise elsewhere.
     - Event 26 excludes __PSScriptPolicyTest_*.ps1, which Windows writes and deletes
       on every execution-policy check.
@@ -111,7 +112,7 @@ function Test-AdminOnlyDirectory {
     $true
 }
 
-$configSha256 = 'AF0648C0A496D874360A1DE584DEE224211C56F9152DDDC93E82479A4545A67B'
+$configSha256 = 'C355B9D3F8600ECA7F4DCDDE16AB3F9F6435990E54C8569A8AACE360C2D19C8C'
 $configUrl    = "https://github.com/26zl/personal-windows-setup/raw/$RepoRef/sysmon/sysmonconfig-export.xml"
 $keptConfig   = Join-Path $env:ProgramData 'Sysmon\sysmonconfig-export.xml'
 $logChannel   = 'Microsoft-Windows-Sysmon/Operational'
