@@ -504,3 +504,25 @@ Describe 'Event logs that do not overwrite' {
         $script:Raw | Should -Match '\$null -eq \$freshSpan\.Days -and \$info\.RecordCount -gt 0'
     }
 }
+
+Describe 'Behaviour seen on a real Windows Server 2025 run' {
+    It 'judges uptime by whether the boot time was read, not by whether it rounds to zero' {
+        $script:Raw | Should -Match '(?s)# 5\. Uptime\s+if \(\$null -eq \$ctx\.LastBoot\)'
+    }
+
+    It 'lists only roots that are both unfamiliar by name and created in the last year' {
+        $script:Raw | Should -Match 'NotBefore -gt \$now\.AddDays\(-365\) -and -not \(Test-KnownRootSubject'
+    }
+
+    It 'does not judge the temperature of a virtual disk' {
+        $script:Raw | Should -Match 'if \(-not \$script:Ctx\.IsVM -and \$null -ne \$rc\.Temperature'
+    }
+
+    It 'shows the first readable line of a failed winget run, not its progress bar' {
+        $script:Raw | Should -Match "Where-Object \{ \`$_ -match '\[A-Za-z\]\{4\}' \}"
+    }
+
+    It 'prints the volume letter once in the BitLocker evidence' {
+        $script:Raw | Should -Not -Match 'System volume \{0\}: protection off'
+    }
+}

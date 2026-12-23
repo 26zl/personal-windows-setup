@@ -76,9 +76,11 @@ jobs:
         shell: pwsh
         run: ./.github/scripts/Invoke-HealthCheckRun.ps1
       - name: Health check under Windows PowerShell 5.1
+        if: ${{ !cancelled() }}
         shell: powershell
         run: ./.github/scripts/Invoke-HealthCheckRun.ps1
       - name: Health check as a script block (the irm | iex route), 5.1
+        if: ${{ !cancelled() }}
         shell: powershell
         run: ./.github/scripts/Invoke-HealthCheckRun.ps1 -Mode ScriptBlock -Fast
 

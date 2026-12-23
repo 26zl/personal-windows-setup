@@ -31,9 +31,13 @@ $errors = @($Error)
 Write-Host ''
 Write-Host ('=' * 60)
 Write-Host "Errors recorded in `$Error: $($errors.Count) ($($PSVersionTable.PSVersion), $Mode)"
-$errors | ForEach-Object {
-    $where = if ($_.InvocationInfo) { "$($_.InvocationInfo.ScriptName):$($_.InvocationInfo.ScriptLineNumber)" } else { '' }
-    Write-Host ("  [{0}] {1} @ {2}" -f $_.FullyQualifiedErrorId, ($_.Exception.Message -replace '\s+', ' '), $where)
+# Missing registry values and paths are how the script asks "is this set?", so they are only counted.
+$quiet = 'does not exist at path|Cannot find path'
+@($errors | Where-Object { $_.Exception.Message -match $quiet }).Count | ForEach-Object { Write-Host "  $_ registry lookups found nothing (expected)" }
+$errors | Where-Object { $_.Exception.Message -notmatch $quiet } | Group-Object { "[{0}] {1}" -f $_.FullyQualifiedErrorId, ($_.Exception.Message -replace '\s+', ' ') } | ForEach-Object {
+    $first = $_.Group[0]
+    $where = if ($first.InvocationInfo) { "line $($first.InvocationInfo.ScriptLineNumber)" } else { '' }
+    Write-Host ("  x{0} {1} ({2})" -f $_.Count, $_.Name, $where)
 }
 
 # Programming mistakes in the script, as opposed to a machine that lacks a log or a class.
@@ -50,7 +54,7 @@ if (-not (Test-Path -LiteralPath $report)) {
     $text = Get-Content -Raw -Encoding UTF8 -LiteralPath $report
     foreach ($category in 'System', 'Stability', 'Drivers', 'Storage', 'Performance', 'Power', 'Network', 'Security', 'Privacy', 'Updates', 'Logging', 'Software') {
         $c = [regex]::Escape($category)
-        if ($text -notmatch "(?m)^\*$c\*$|^\*\*$c\*\*$|^- \[$c\] ") { $problems.Add("The report has nothing for the $category category.") }
+        if ($text -notmatch "(?m)^\*$c\*\r?$|^\*\*$c\*\*\r?$|^- \[$c\] ") { $problems.Add("The report has nothing for the $category category.") }
     }
     foreach ($m in [regex]::Matches($text, "(?m)^### \[\w+\] The '(\w+)' check failed.*\r?\n\r?\n.*\r?\n\r?\n\*\*Found:\*\* (.*)$")) {
         $problems.Add("The $($m.Groups[1].Value) check crashed: $($m.Groups[2].Value)")

@@ -714,7 +714,7 @@ function Test-SystemHealth {
     }
 
     # 5. Uptime
-    if ($uptimeHours -le 0) {
+    if ($null -eq $ctx.LastBoot) {
         Add-Skip -Message 'Uptime: could not read the time of the last boot.'
     }
     elseif ($uptimeHours -gt 720) {
@@ -2417,7 +2417,8 @@ function Test-StorageHealth {
                 }
             }
 
-            if ($null -ne $rc.Temperature -and $rc.Temperature -gt 0 -and $rc.Temperature -lt 150) {
+            # A virtual disk reports the host's number, or an invented one, for a cooling system this machine cannot influence.
+            if (-not $script:Ctx.IsVM -and $null -ne $rc.Temperature -and $rc.Temperature -gt 0 -and $rc.Temperature -lt 150) {
                 $temp = [double]$rc.Temperature
                 if ($temp -gt 70) {
                     Add-Finding -Severity 'High' -Title "Disk $name is running hot" `
@@ -6166,7 +6167,7 @@ function Test-SecurityHealth {
                 $impactText = 'This is a laptop. If it is lost or stolen, all the content can be read by moving the disk to another PC.'
             }
             Add-Finding -Severity $severity -Title 'The system disk is not encrypted' `
-                -Evidence ("System volume {0}: protection off, status '{1}' (source: {2})" -f $systemVolume.Mount, $systemVolume.State, $volumeSource) `
+                -Evidence ("System volume {0} protection off, status '{1}' (source: {2})" -f $systemVolume.Mount, $systemVolume.State, $volumeSource) `
                 -Impact $impactText `
                 -Fix 'Settings -> Privacy & security -> Device encryption, or Control Panel -> BitLocker Drive Encryption. Remember to keep the recovery key.' `
                 -Confidence Certain
@@ -6581,14 +6582,18 @@ function Test-SecurityHealth {
     } else {
         try {
             $rootCerts = @(Get-ChildItem -Path 'Cert:\LocalMachine\Root' -ErrorAction Stop)
-            # Anything outside the known names is usually legitimate (AV products, corporate proxies,
-            # developer tools), so it is listed for review at low severity.
+            # The store of a current Windows holds hundreds of genuine roots from CAs all over the
+            # world, so an unfamiliar name alone says nothing. A root that is both unfamiliar and
+            # created within the last year is what an antivirus product, a proxy, a developer tool
+            # or malware generates for itself, and that is the one worth a look (low severity).
             $unknownRoots = @()
             $expiringRoots = @()
             $now = Get-Date
             foreach ($cert in $rootCerts) {
                 $subject = [string]$cert.Subject
-                if (-not (Test-KnownRootSubject -Subject $subject)) { $unknownRoots += $subject }
+                if ($cert.NotBefore -gt $now.AddDays(-365) -and -not (Test-KnownRootSubject -Subject $subject)) {
+                    $unknownRoots += ('{0} (created {1})' -f $subject, $cert.NotBefore.ToString('yyyy-MM-dd'))
+                }
                 if ($cert.NotAfter -gt $now -and $cert.NotAfter -lt $now.AddDays(60)) {
                     $expiringRoots += ('{0} (expires {1})' -f $subject, $cert.NotAfter.ToString('yyyy-MM-dd'))
                 }
@@ -6598,13 +6603,13 @@ function Test-SecurityHealth {
                 $shown = @($unknownRoots | Select-Object -First 6)
                 $suffix = ''
                 if ($unknownRoots.Count -gt $shown.Count) { $suffix = (' (+{0} more)' -f ($unknownRoots.Count - $shown.Count)) }
-                Add-Finding -Severity Low -Title 'Root certificates to review: the name matches no well-known public certificate authority' `
-                    -Evidence ("{0} of {1} root certificates have an unfamiliar name: {2}{3}" -f $unknownRoots.Count, $rootCerts.Count, ($shown -join '; '), $suffix) `
+                Add-Finding -Severity Low -Title 'A recently created root certificate has no well-known authority name' `
+                    -Evidence ("{0} of {1} root certificates were created in the last year and have an unfamiliar name: {2}{3}" -f $unknownRoots.Count, $rootCerts.Count, ($shown -join '; '), $suffix) `
                     -Impact 'A root certificate in this store can sign valid certificates for any website at all. If one is put there by malware or an insecure proxy, HTTPS traffic can be intercepted. Antivirus products, corporate proxies and developer tools do however also put entirely legitimate certificates here, so an unfamiliar name is a reason to look, not a sign of compromise.' `
                     -Fix 'Open certlm.msc -> Trusted Root Certification Authorities -> Certificates and check that every entry belongs to software you installed yourself.' `
                     -Confidence Uncertain
             } else {
-                Add-Ok -Message ("All {0} root certificates carry the name of a well-known public certificate authority. Names can be copied, so this does not prove they are genuine." -f $rootCerts.Count)
+                Add-Ok -Message ("None of the {0} root certificates is both created in the last year and unfamiliar by name. Names can be copied, so this does not prove they are genuine." -f $rootCerts.Count)
             }
 
             if ($expiringRoots.Count -gt 0) {
@@ -7415,7 +7420,7 @@ function Test-PrivacyHealth {
         Add-Skip -Message 'App suggestions: the ContentDeliveryManager key sets no suggestion flags, so Windows uses its defaults and the state could not be read.'
     } elseif ($suggestOn.Count -gt 0 -or $subOn -gt 0) {
         Add-Finding -Severity 'Low' -Title 'Tailored content and app suggestions are active' `
-            -Evidence "$subOn of $subTotal SubscribedContent flags are on$(if ($suggestOn.Count) { ", and these are 1: $($suggestOn -join ', ')" } else { '' })." `
+            -Evidence "$subOn of $subTotal SubscribedContent flags are on$(if ($suggestOn.Count) { "; set to 1: $($suggestOn -join ', ')" } else { '' })." `
             -Impact 'The Start menu, the lock screen and Settings show suggestions picked from your usage, and SilentInstalledAppsEnabled lets Windows install sponsored apps without asking.' `
             -Fix 'Settings > Privacy & security > General, and Settings > Personalization > Start > turn off suggestions and tips.' `
             -Confidence 'Certain'
@@ -8217,7 +8222,8 @@ function Test-UpdateHealth {
             $wingetRaw = $wingetRun.Output
             $wingetExit = $wingetRun.ExitCode
             if ($wingetExit -ne 0) {
-                $firstLine = @($wingetRaw -split "`r?`n" | Where-Object { $_.Trim() }) | Select-Object -First 1
+                $firstLine = @($wingetRaw -split '[\r\n]+' | Where-Object { $_ -match '[A-Za-z]{4}' }) | Select-Object -First 1
+                if ($firstLine -and $firstLine.Length -gt 200) { $firstLine = $firstLine.Substring(0, 200) }
                 Add-Skip -Message "winget upgrade exited with code $wingetExit - package list not assessed. $firstLine"
                 return
             }
