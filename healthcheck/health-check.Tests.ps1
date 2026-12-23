@@ -409,3 +409,98 @@ Describe 'Delegated audit without elevation' {
         $script:Raw | Should -Match 'Get-ComputerRestorePoint is not available here'
     }
 }
+
+Describe 'Event log reads' {
+    BeforeAll {
+        $assignment = $script:Ast.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$getEvents' }, $true) |
+            Select-Object -First 1
+        $script:GetEvents = [scriptblock]::Create($assignment.Right.Extent.Text.Trim().Trim('{', '}'))
+        # Stands in for the cmdlet, which does not exist on Linux.
+        if (-not (Get-Command Get-WinEvent -ErrorAction SilentlyContinue)) {
+            function Get-WinEvent {
+                [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Test stub for a cmdlet that is missing on Linux.')]
+                param($FilterHashtable, $MaxEvents, $ErrorAction)
+                $null = $FilterHashtable, $MaxEvents, $ErrorAction
+            }
+        }
+        $script:ErrorWith = {
+            param($Id)
+            [System.Management.Automation.ErrorRecord]::new([Exception]::new('x'), $Id, [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)
+        }
+    }
+
+    It 'returns an empty array, not $null, when no event matches' {
+        $record = & $script:ErrorWith 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand'
+        Mock Get-WinEvent { throw $record }
+        $result = & $script:GetEvents @{ LogName = 'System' } 10
+        $null -eq $result | Should -BeFalse
+        @($result).Count | Should -Be 0
+    }
+
+    It 'returns $null when the log could not be read' {
+        $record = & $script:ErrorWith 'System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.GetWinEventCommand'
+        Mock Get-WinEvent { throw $record }
+        $null -eq (& $script:GetEvents @{ LogName = 'Application' } 10) | Should -BeTrue
+    }
+
+    It 'turns an unreadable log into a skip at every call site' {
+        $calls = [regex]::Matches($script:Raw, '=\s*& \$getEvents').Count
+        $guards = [regex]::Matches($script:Raw, "\`$null -eq \`$(bugchecks|whea|appEvents|svcEvents|diskEvents)\b").Count +
+        [regex]::Matches($script:Raw, 'storageUnreadable\)|\$null -eq \$kernelPower').Count
+        $calls | Should -Be 8
+        $guards | Should -BeGreaterOrEqual 7
+    }
+}
+
+Describe 'Root certificate names' {
+    BeforeAll {
+        $fn = $script:Functions | Where-Object Name -eq 'Test-KnownRootSubject'
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+
+    It 'recognises real public CA names by organization or common name' -ForEach @(
+        @{ Subject = 'CN=DigiCert Global Root G2, OU=www.digicert.com, O=DigiCert Inc, C=US' }
+        @{ Subject = 'CN=ISRG Root X1, O=Internet Security Research Group, C=US' }
+        @{ Subject = 'CN=UCA Global G2 Root, O=UniTrust, C=CN' }
+        @{ Subject = 'CN=Class 3 Public Primary Certification Authority, O="VeriSign, Inc.", C=US' }
+    ) {
+        Test-KnownRootSubject -Subject $Subject | Should -BeTrue
+    }
+
+    It 'does not accept a generic "Root CA" name, a lookalike inside a word, or a token in another field' -ForEach @(
+        @{ Subject = 'CN=Something Root CA, O=Contoso' }
+        @{ Subject = 'CN=Educational Root, O=Educa Ltd' }
+        @{ Subject = 'CN=Proxy, OU=Microsoft, O=Contoso' }
+        @{ Subject = 'CN=Banff Gateway, O=Contoso' }
+    ) {
+        Test-KnownRootSubject -Subject $Subject | Should -BeFalse
+    }
+}
+
+Describe 'Settings that depend on the active antivirus' {
+    It 'reads the cloud, PUA, network protection, controlled folder and ASR settings only when Defender is the active antivirus' {
+        foreach ($name in 'MAPSReporting', 'PUAProtection', 'EnableNetworkProtection', 'EnableControlledFolderAccess', 'AttackSurfaceReductionRules_Ids') {
+            $use = @($script:Ast.FindAll({ param($n)
+                        $n -is [System.Management.Automation.Language.MemberExpressionAst] -and $n.Member.Extent.Text -eq $name }, $true)) |
+                Select-Object -First 1
+            $use | Should -Not -BeNullOrEmpty -Because $name
+            $guarded = $false
+            for ($p = $use.Parent; $p; $p = $p.Parent) {
+                if ($p -is [System.Management.Automation.Language.IfStatementAst] -and $p.Clauses[0].Item1.Extent.Text -eq '$defenderNormalMode') { $guarded = $true }
+            }
+            $guarded | Should -BeTrue -Because "$name must not warn while another antivirus is active"
+        }
+    }
+}
+
+Describe 'Event logs that do not overwrite' {
+    It 'reports a full log in Retain mode, and no longer says it has not filled up' {
+        $retain = $script:Raw.IndexOf("[string]`$info.LogMode -eq 'Retain' -and `$fillPct -ge 90")
+        $notWrapped = $script:Raw.IndexOf('if (-not $hasWrapped) {')
+        $retain | Should -BeGreaterThan 0
+        $retain | Should -BeLessThan $notWrapped
+        $script:Raw | Should -Match "is full and set not to overwrite"
+        $script:Raw | Should -Match '\$null -eq \$freshSpan\.Days -and \$info\.RecordCount -gt 0'
+    }
+}

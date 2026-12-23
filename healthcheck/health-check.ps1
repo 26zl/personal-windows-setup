@@ -1135,14 +1135,16 @@ function Test-StabilityHealth {
     $getEvents = {
         param($Filter, $Max)
         try {
+            # The comma keeps an empty result an empty array, so it differs from $null.
             if ($Max) {
-                return @(Get-WinEvent -FilterHashtable $Filter -MaxEvents $Max -ErrorAction Stop)
+                return , @(Get-WinEvent -FilterHashtable $Filter -MaxEvents $Max -ErrorAction Stop)
             }
-            return @(Get-WinEvent -FilterHashtable $Filter -ErrorAction Stop)
+            return , @(Get-WinEvent -FilterHashtable $Filter -ErrorAction Stop)
         } catch {
-            # No matches, unknown provider or an unreadable log all mean "nothing
-            # to report"; each caller decides whether that counts as healthy.
-            return @()
+            # "No events match" is an empty array. Anything else (an unreadable log, no
+            # access) returns $null, which every caller reports as a skip, never as healthy.
+            if ($_.FullyQualifiedErrorId -like 'NoMatchingEventsFound*') { return , @() }
+            return $null
         }
     }
 
@@ -1258,7 +1260,9 @@ function Test-StabilityHealth {
         StartTime    = $since30
     } 200
 
-    if ($bugchecks.Count -eq 0) {
+    if ($null -eq $bugchecks) {
+        Add-Skip -Message 'The System log could not be read, so blue screens were not checked.'
+    } elseif ($bugchecks.Count -eq 0) {
         Add-Ok -Message "No BugCheck events (ID 1001) in the System log in the last 30 days$windowNote."
     } else {
         # The bugcheck code is the only part that says *why* the machine stopped.
@@ -1305,7 +1309,9 @@ function Test-StabilityHealth {
 
     # A power cut logs both events, so the larger count is the number of occurrences.
     $unexpectedCount = [math]::Max($hardResets.Count, $dirtyShutdown.Count)
-    if ($unexpectedCount -eq 0) {
+    if ($unexpectedCount -eq 0 -and ($null -eq $kernelPower -or $null -eq $dirtyShutdown)) {
+        Add-Skip -Message 'The System log could not be read, so unexpected shutdowns were not checked.'
+    } elseif ($unexpectedCount -eq 0) {
         Add-Ok -Message "No unexpected shutdowns (event 41 or 6008) in the last 30 days$windowNote."
     } else {
         $stampSource = $hardResets
@@ -1328,7 +1334,9 @@ function Test-StabilityHealth {
         StartTime    = $since30
     } 500
 
-    if ($whea.Count -eq 0) {
+    if ($null -eq $whea) {
+        Add-Skip -Message 'The System log could not be read, so WHEA hardware errors were not checked.'
+    } elseif ($whea.Count -eq 0) {
         Add-Ok -Message "No WHEA hardware errors reported in the last 30 days$windowNote."
     } else {
         # Level 1/2 are uncorrected faults the CPU, memory or PCIe bus could not
@@ -1371,7 +1379,9 @@ function Test-StabilityHealth {
         StartTime    = $since14
     } 500
 
-    if ($appEvents.Count -eq 0) {
+    if ($null -eq $appEvents) {
+        Add-Skip -Message 'The Application log could not be read, so application crashes were not checked.'
+    } elseif ($appEvents.Count -eq 0) {
         Add-Ok -Message 'No application crashes or hangs in the Application log in the last 14 days.'
     } else {
         $byApp = @($appEvents | Group-Object { & $getData $_ 'AppName' 0 } |
@@ -1415,7 +1425,9 @@ function Test-StabilityHealth {
 
     $svcEvents = & $getEvents @{ LogName = 'System'; Id = @(7031, 7034); StartTime = $since30 } 500
 
-    if ($svcEvents.Count -eq 0) {
+    if ($null -eq $svcEvents) {
+        Add-Skip -Message 'The System log could not be read, so service crashes were not checked.'
+    } elseif ($svcEvents.Count -eq 0) {
         Add-Ok -Message "No services have terminated unexpectedly (event 7031/7034) in the last 30 days$windowNote."
     } else {
         # Service Control Manager puts the service display name first; it has no
@@ -1465,7 +1477,9 @@ function Test-StabilityHealth {
             -not ($_.ProviderName -eq 'volmgr' -and @(45, 46, 49) -contains $_.Id)
         })
 
-    if ($realDiskErrors.Count -eq 0) {
+    if ($null -eq $diskEvents) {
+        Add-Skip -Message 'The System log could not be read, so disk I/O errors were not checked.'
+    } elseif ($realDiskErrors.Count -eq 0) {
         Add-Ok -Message "No I/O or file system errors from disk, Ntfs, storahci or stornvme in the last 30 days$windowNote."
     } else {
         $diskDetail = (@($realDiskErrors | Group-Object ProviderName, Id | Sort-Object Count -Descending |
@@ -1503,6 +1517,7 @@ function Test-StabilityHealth {
         Level        = @(3)
         StartTime    = $since30
     } 500
+    $storageUnreadable = $null -eq $storageWarnings
     $storageWarnings = @($storageWarnings | Where-Object {
             ($_.ProviderName -eq 'disk' -and $_.Id -eq 153) -or
             ($_.ProviderName -in @('storahci', 'stornvme') -and $_.Id -eq 129)
@@ -1532,7 +1547,9 @@ function Test-StabilityHealth {
         $storageWarnings = @($fixedWarnings)
     }
 
-    if ($storageWarnings.Count -eq 0) {
+    if ($storageUnreadable) {
+        Add-Skip -Message 'The System log could not be read, so storage retries were not checked.'
+    } elseif ($storageWarnings.Count -eq 0) {
         $removableNote = ''
         if ($removableWarnings.Count -gt 0) {
             $removableNote = " ($($removableWarnings.Count) retry event(s) on removable drives were ignored - normal for USB media)"
@@ -5463,6 +5480,37 @@ function Test-NetworkHealth {
 # throughout: a missing value means "Windows default" and is not flagged, only an
 # explicitly weakened one is; and every probe is isolated, because SecurityCenter2,
 # the Defender module, BitLocker and DeviceGuard are all absent on some SKUs.
+function Test-KnownRootSubject {
+    # True when the organization or common name of a root certificate starts with the name of a
+    # well-known public CA. A name can be typed by anyone, so this only decides what to list for
+    # review; it is not proof that a certificate is genuine. Only O= and CN= are read, and a
+    # token must start a word, so "UCA" does not match "educa".
+    param([string]$Subject)
+    $tokens = @(
+        'Microsoft', 'DigiCert', 'VeriSign', 'Symantec', 'Baltimore', 'GlobalSign', 'Entrust',
+        'Sectigo', 'COMODO', 'USERTrust', 'AddTrust', 'GoDaddy', 'Go Daddy', 'Starfield',
+        'Amazon', 'Thawte', 'GeoTrust', 'IdenTrust', 'DST Root', 'ISRG', "Let's Encrypt",
+        'Certum', 'Buypass', 'QuoVadis', 'SwissSign', 'T-Systems', 'TeliaSonera', 'Telia',
+        'Actalis', 'D-TRUST', 'SSL.com', 'AffirmTrust', 'SecureTrust', 'XRamp', 'NetLock',
+        'Security Communication', 'Trustwave', 'Certigna', 'HARICA', 'Hellenic', 'TWCA',
+        'Chambers', 'Camerfirma', 'ePKI', 'Autoridad', 'Izenpe', 'Microsec', 'OISTE',
+        'WISeKey', 'Staat der Nederlanden', 'SZAFIR', 'Hongkong', 'SecureSign', 'Trustis',
+        'Atos', 'emSign', 'vTrus', 'UCA', 'CFCA', 'GDCA', 'ANF', 'NAVER', 'Root Agency',
+        'DoD', 'Federal Common Policy', 'Certainly', 'BJCA', 'TrustAsia', 'Google Trust',
+        'GTS Root', 'GTS CA', 'Cybertrust', 'AC RAIZ', 'Firmaprofesional', 'e-Szigno',
+        'TUBITAK', 'Deutsche Telekom', 'LuxTrust', 'Disig', 'ACCV', 'Halcom', 'A-Trust',
+        'Certipost', 'DigitalSign', 'E-Tugra', 'TrustCor', 'GlobalTrust', 'Apple Root',
+        'Sertifika'
+    )
+    foreach ($part in [regex]::Matches($Subject, '(?:^|,\s*)(?:CN|O)=("[^"]*"|[^,]*)')) {
+        $value = $part.Groups[1].Value.Trim('"')
+        foreach ($token in $tokens) {
+            if ($value -match ('(?i)(?<![A-Za-z0-9])' + [regex]::Escape($token))) { return $true }
+        }
+    }
+    $false
+}
+
 function Test-SecurityHealth {
     [CmdletBinding()]
     param()
@@ -5744,68 +5792,72 @@ function Test-SecurityHealth {
             }
         }
 
-        $mapsValue = [int]$mpPref.MAPSReporting
-        if ($mapsValue -eq 0) {
-            Add-Finding -Severity Medium -Title 'Defender cloud-delivered protection is turned off' `
-                -Evidence 'Get-MpPreference -> MAPSReporting = 0 (Disabled)' `
-                -Impact 'Defender loses lookups against the Microsoft cloud, which is what stops brand new threats before a signature exists.' `
-                -Fix 'Windows Security -> Virus & threat protection -> Settings -> turn on Cloud-delivered protection.' `
-                -Confidence Certain
-        } else {
-            Add-Ok -Message ("Cloud-delivered protection is on (MAPSReporting = {0})." -f $mapsValue)
-        }
+        if ($defenderNormalMode) {
+            $mapsValue = [int]$mpPref.MAPSReporting
+            if ($mapsValue -eq 0) {
+                Add-Finding -Severity Medium -Title 'Defender cloud-delivered protection is turned off' `
+                    -Evidence 'Get-MpPreference -> MAPSReporting = 0 (Disabled)' `
+                    -Impact 'Defender loses lookups against the Microsoft cloud, which is what stops brand new threats before a signature exists.' `
+                    -Fix 'Windows Security -> Virus & threat protection -> Settings -> turn on Cloud-delivered protection.' `
+                    -Confidence Certain
+            } else {
+                Add-Ok -Message ("Cloud-delivered protection is on (MAPSReporting = {0})." -f $mapsValue)
+            }
 
-        if ([int]$mpPref.SubmitSamplesConsent -eq 2) {
-            Add-Finding -Severity Low -Title 'Automatic sample submission to Microsoft is turned off' `
-                -Evidence 'Get-MpPreference -> SubmitSamplesConsent = 2 (Never send)' `
-                -Impact 'Suspicious files are not analyzed in the cloud, so cloud protection gives weaker answers on unknown files.' `
-                -Fix 'Windows Security -> Virus & threat protection -> Settings -> Automatic sample submission.' `
-                -Confidence Certain
-        }
+            if ([int]$mpPref.SubmitSamplesConsent -eq 2) {
+                Add-Finding -Severity Low -Title 'Automatic sample submission to Microsoft is turned off' `
+                    -Evidence 'Get-MpPreference -> SubmitSamplesConsent = 2 (Never send)' `
+                    -Impact 'Suspicious files are not analyzed in the cloud, so cloud protection gives weaker answers on unknown files.' `
+                    -Fix 'Windows Security -> Virus & threat protection -> Settings -> Automatic sample submission.' `
+                    -Confidence Certain
+            }
 
-        $puaValue = [int]$mpPref.PUAProtection
-        if ($puaValue -eq 0) {
-            Add-Finding -Severity Low -Title 'Potentially unwanted app (PUA) protection is off' `
-                -Evidence 'Get-MpPreference -> PUAProtection = 0' `
-                -Impact 'Browser hijackers, fake "PC optimizers" and adware are not blocked.' `
-                -Fix 'Windows Security -> App & browser control -> Reputation-based protection settings -> Potentially unwanted app blocking.' `
-                -Confidence Certain
-        } else {
-            Add-Ok -Message ("PUA protection is active (PUAProtection = {0})." -f $puaValue)
-        }
+            $puaValue = [int]$mpPref.PUAProtection
+            if ($puaValue -eq 0) {
+                Add-Finding -Severity Low -Title 'Potentially unwanted app (PUA) protection is off' `
+                    -Evidence 'Get-MpPreference -> PUAProtection = 0' `
+                    -Impact 'Browser hijackers, fake "PC optimizers" and adware are not blocked.' `
+                    -Fix 'Windows Security -> App & browser control -> Reputation-based protection settings -> Potentially unwanted app blocking.' `
+                    -Confidence Certain
+            } else {
+                Add-Ok -Message ("PUA protection is active (PUAProtection = {0})." -f $puaValue)
+            }
 
-        $netProt = [int]$mpPref.EnableNetworkProtection
-        if ($netProt -eq 0) {
-            Add-Finding -Severity Medium -Title 'Network Protection is off' `
-                -Evidence 'Get-MpPreference -> EnableNetworkProtection = 0' `
-                -Impact 'Outbound connections to known phishing and malware domains are not blocked, whatever browser is used.' `
-                -Fix "Turn it on in Windows Security, or with the command: Set-MpPreference -EnableNetworkProtection Enabled" `
-                -Confidence Certain
-        } elseif ($netProt -eq 2) {
-            Add-Finding -Severity Low -Title 'Network Protection is in audit mode and blocks nothing' `
-                -Evidence 'Get-MpPreference -> EnableNetworkProtection = 2 (AuditMode)' `
-                -Impact 'Malicious domains are logged, but the connection is let through.' `
-                -Fix "Set-MpPreference -EnableNetworkProtection Enabled" `
-                -Confidence Certain
-        } else {
-            Add-Ok -Message 'Network Protection blocks malicious domains.'
-        }
+            $netProt = [int]$mpPref.EnableNetworkProtection
+            if ($netProt -eq 0) {
+                Add-Finding -Severity Medium -Title 'Network Protection is off' `
+                    -Evidence 'Get-MpPreference -> EnableNetworkProtection = 0' `
+                    -Impact 'Outbound connections to known phishing and malware domains are not blocked, whatever browser is used.' `
+                    -Fix "Turn it on in Windows Security, or with the command: Set-MpPreference -EnableNetworkProtection Enabled" `
+                    -Confidence Certain
+            } elseif ($netProt -eq 2) {
+                Add-Finding -Severity Low -Title 'Network Protection is in audit mode and blocks nothing' `
+                    -Evidence 'Get-MpPreference -> EnableNetworkProtection = 2 (AuditMode)' `
+                    -Impact 'Malicious domains are logged, but the connection is let through.' `
+                    -Fix "Set-MpPreference -EnableNetworkProtection Enabled" `
+                    -Confidence Certain
+            } else {
+                Add-Ok -Message 'Network Protection blocks malicious domains.'
+            }
 
-        $cfaValue = [int]$mpPref.EnableControlledFolderAccess
-        if ($cfaValue -eq 0) {
-            Add-Finding -Severity Low -Title 'Controlled folder access (ransomware protection) is off' `
-                -Evidence 'Get-MpPreference -> EnableControlledFolderAccess = 0' `
-                -Impact 'Unknown programs can write freely in Documents, Pictures and other user folders - which is exactly what ransomware does.' `
-                -Fix 'Windows Security -> Virus & threat protection -> Ransomware protection -> Controlled folder access. Note that it may require you to allow your own programs.' `
-                -Confidence Likely
-        } elseif ($cfaValue -eq 2 -or $cfaValue -eq 4) {
-            Add-Finding -Severity Low -Title 'Controlled folder access is in audit mode and blocks nothing' `
-                -Evidence ("Get-MpPreference -> EnableControlledFolderAccess = {0} (audit)" -f $cfaValue) `
-                -Impact 'Writes to the protected folders are only logged, never stopped - ransomware runs exactly as it would with the feature off.' `
-                -Fix "Set-MpPreference -EnableControlledFolderAccess Enabled" `
-                -Confidence Certain
+            $cfaValue = [int]$mpPref.EnableControlledFolderAccess
+            if ($cfaValue -eq 0) {
+                Add-Finding -Severity Low -Title 'Controlled folder access (ransomware protection) is off' `
+                    -Evidence 'Get-MpPreference -> EnableControlledFolderAccess = 0' `
+                    -Impact 'Unknown programs can write freely in Documents, Pictures and other user folders - which is exactly what ransomware does.' `
+                    -Fix 'Windows Security -> Virus & threat protection -> Ransomware protection -> Controlled folder access. Note that it may require you to allow your own programs.' `
+                    -Confidence Likely
+            } elseif ($cfaValue -eq 2 -or $cfaValue -eq 4) {
+                Add-Finding -Severity Low -Title 'Controlled folder access is in audit mode and blocks nothing' `
+                    -Evidence ("Get-MpPreference -> EnableControlledFolderAccess = {0} (audit)" -f $cfaValue) `
+                    -Impact 'Writes to the protected folders are only logged, never stopped - ransomware runs exactly as it would with the feature off.' `
+                    -Fix "Set-MpPreference -EnableControlledFolderAccess Enabled" `
+                    -Confidence Certain
+            } else {
+                Add-Ok -Message ("Controlled folder access is active against ransomware (EnableControlledFolderAccess = {0})." -f $cfaValue)
+            }
         } else {
-            Add-Ok -Message ("Controlled folder access is active against ransomware (EnableControlledFolderAccess = {0})." -f $cfaValue)
+            Add-Skip -Message 'Defender cloud protection, sample submission, PUA, Network Protection and Controlled folder access do not apply: Defender is not the active antivirus here (or its mode could not be read).'
         }
 
         # Defender exclusions. Without admin, Get-MpPreference returns the literal string
@@ -5877,47 +5929,52 @@ function Test-SecurityHealth {
             Add-Ok -Message 'Defender has no exclusions for folders, processes or file types - the whole disk is scanned.'
         }
 
-        # ASR rules
+        if ($defenderNormalMode) {
+            # ASR rules
 
-        $asrNames = @{
-            '56a863a9-875e-4185-98a7-b882c64b5ce5' = 'Block abuse of exploited vulnerable signed drivers'
-            '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2' = 'Block credential stealing from LSASS'
-            'be9ba2d9-53ea-4cdc-84e5-9b1eeee46550' = 'Block executable content from email and webmail'
-            'd4f940ab-401b-4efc-aadc-ad5f3c50688a' = 'Block Office from creating child processes'
-        }
+            $asrNames = @{
+                '56a863a9-875e-4185-98a7-b882c64b5ce5' = 'Block abuse of exploited vulnerable signed drivers'
+                '9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2' = 'Block credential stealing from LSASS'
+                'be9ba2d9-53ea-4cdc-84e5-9b1eeee46550' = 'Block executable content from email and webmail'
+                'd4f940ab-401b-4efc-aadc-ad5f3c50688a' = 'Block Office from creating child processes'
+            }
 
-        $asrIds = @($mpPref.AttackSurfaceReductionRules_Ids | Where-Object { $_ })
-        $asrActions = @($mpPref.AttackSurfaceReductionRules_Actions)
-        $asrState = @{}
-        for ($i = 0; $i -lt $asrIds.Count; $i++) {
-            $action = 0
-            if ($i -lt $asrActions.Count -and $null -ne $asrActions[$i]) { $action = [int]$asrActions[$i] }
-            $asrState[([string]$asrIds[$i]).ToLowerInvariant()] = $action
-        }
+            $asrIds = @($mpPref.AttackSurfaceReductionRules_Ids | Where-Object { $_ })
+            $asrActions = @($mpPref.AttackSurfaceReductionRules_Actions)
+            $asrState = @{}
+            for ($i = 0; $i -lt $asrIds.Count; $i++) {
+                $action = 0
+                if ($i -lt $asrActions.Count -and $null -ne $asrActions[$i]) { $action = [int]$asrActions[$i] }
+                $asrState[([string]$asrIds[$i]).ToLowerInvariant()] = $action
+            }
 
-        $blockedCount = @($asrState.Values | Where-Object { $_ -eq 1 }).Count
-        $auditCount = @($asrState.Values | Where-Object { $_ -eq 2 -or $_ -eq 6 }).Count
+            $blockedCount = @($asrState.Values | Where-Object { $_ -eq 1 }).Count
+            $auditCount = @($asrState.Values | Where-Object { $_ -eq 2 -or $_ -eq 6 }).Count
 
-        $missingKeyRules = @()
-        foreach ($ruleId in $asrNames.Keys) {
-            if (-not $asrState.ContainsKey($ruleId) -or $asrState[$ruleId] -ne 1) { $missingKeyRules += $asrNames[$ruleId] }
-        }
+            $missingKeyRules = @()
+            foreach ($ruleId in $asrNames.Keys) {
+                if (-not $asrState.ContainsKey($ruleId) -or $asrState[$ruleId] -ne 1) { $missingKeyRules += $asrNames[$ruleId] }
+            }
 
-        if ($asrIds.Count -eq 0) {
-            Add-Finding -Severity Medium -Title 'No ASR (Attack Surface Reduction) rules are configured' `
-                -Evidence 'Get-MpPreference -> AttackSurfaceReductionRules_Ids is empty' `
-                -Impact 'The most common attack paths - Office macros starting processes, scripts running downloaded files, password theft from LSASS - are not blocked.' `
-                -Fix "Enable the most important rules, for example: Add-MpPreference -AttackSurfaceReductionRules_Ids 9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2 -AttackSurfaceReductionRules_Actions Enabled" `
-                -Confidence Likely
-        } elseif ($missingKeyRules.Count -gt 0) {
-            Add-Finding -Severity Medium -Title 'Key ASR rules are not in block mode' `
-                -Evidence ("{0} of {1} configured rules block, {2} are in audit/warn. Not blocking: {3}" -f $blockedCount, $asrIds.Count, $auditCount, ($missingKeyRules -join '; ')) `
-                -Impact 'The rules that are missing cover the most used attack paths against an ordinary PC.' `
-                -Fix "Set them to Enabled with Add-MpPreference -AttackSurfaceReductionRules_Ids <guid> -AttackSurfaceReductionRules_Actions Enabled" `
-                -Confidence Likely
+            if ($asrIds.Count -eq 0) {
+                Add-Finding -Severity Medium -Title 'No ASR (Attack Surface Reduction) rules are configured' `
+                    -Evidence 'Get-MpPreference -> AttackSurfaceReductionRules_Ids is empty' `
+                    -Impact 'The most common attack paths - Office macros starting processes, scripts running downloaded files, password theft from LSASS - are not blocked.' `
+                    -Fix "Enable the most important rules, for example: Add-MpPreference -AttackSurfaceReductionRules_Ids 9e6c4e1f-7d60-472f-ba1a-a39ef669e4b2 -AttackSurfaceReductionRules_Actions Enabled" `
+                    -Confidence Likely
+            } elseif ($missingKeyRules.Count -gt 0) {
+                Add-Finding -Severity Medium -Title 'Key ASR rules are not in block mode' `
+                    -Evidence ("{0} of {1} configured rules block, {2} are in audit/warn. Not blocking: {3}" -f $blockedCount, $asrIds.Count, $auditCount, ($missingKeyRules -join '; ')) `
+                    -Impact 'The rules that are missing cover the most used attack paths against an ordinary PC.' `
+                    -Fix "Set them to Enabled with Add-MpPreference -AttackSurfaceReductionRules_Ids <guid> -AttackSurfaceReductionRules_Actions Enabled" `
+                    -Confidence Likely
+            } else {
+                Add-Ok -Message ("ASR: {0} of {1} rules block, including all the most valuable ones (LSASS, vulnerable drivers, email attachments, Office child processes)." -f $blockedCount, $asrIds.Count)
+            }
         } else {
-            Add-Ok -Message ("ASR: {0} of {1} rules block, including all the most valuable ones (LSASS, vulnerable drivers, email attachments, Office child processes)." -f $blockedCount, $asrIds.Count)
+            Add-Skip -Message 'Attack Surface Reduction rules do not apply: they need Defender as the active antivirus, and another product has that role here, or the mode could not be read.'
         }
+
     }
 
     # 4. VBS, HVCI and Credential Guard
@@ -6524,36 +6581,14 @@ function Test-SecurityHealth {
     } else {
         try {
             $rootCerts = @(Get-ChildItem -Path 'Cert:\LocalMachine\Root' -ErrorAction Stop)
-            # Why: nearly every large CA shows up with the organization name in the subject. Anything
-            # outside this list is usually legitimate (AV products, corporate proxies, developer tools),
-            # hence Likely and not a higher severity.
-            $knownCaTokens = @(
-                'Microsoft', 'DigiCert', 'VeriSign', 'Symantec', 'Baltimore', 'GlobalSign', 'Entrust',
-                'Sectigo', 'COMODO', 'USERTrust', 'AddTrust', 'GoDaddy', 'Go Daddy', 'Starfield',
-                'Amazon', 'Thawte', 'GeoTrust', 'IdenTrust', 'DST Root', 'ISRG', "Let's Encrypt",
-                'Certum', 'Buypass', 'QuoVadis', 'SwissSign', 'T-Systems', 'TeliaSonera', 'Telia',
-                'Actalis', 'D-TRUST', 'SSL.com', 'AffirmTrust', 'SecureTrust', 'XRamp', 'NetLock',
-                'Security Communication', 'Trustwave', 'Certigna', 'HARICA', 'Hellenic', 'TWCA',
-                'Chambers', 'Camerfirma', 'ePKI', 'Autoridad', 'Izenpe', 'Microsec', 'OISTE',
-                'WISeKey', 'Staat der Nederlanden', 'SZAFIR', 'Hongkong', 'SecureSign', 'Trustis',
-                'Atos', 'emSign', 'vTrus', 'UCA', 'CFCA', 'GDCA', 'ANF', 'NAVER', 'Root Agency',
-                'DoD ', 'Federal Common Policy', 'Certainly', 'BJCA', 'TrustAsia', 'Google Trust',
-                'GTS Root', 'GTS CA', 'Cybertrust', 'AC RAIZ', 'Firmaprofesional', 'e-Szigno',
-                'TUBITAK', 'Deutsche Telekom', 'LuxTrust', 'Disig', 'ACCV', 'Halcom', 'A-Trust',
-                'Certipost', 'DigitalSign', 'E-Tugra', 'TrustCor', 'GlobalTrust', 'Apple Root',
-                'Sertifika', 'Root CA'
-            )
-
+            # Anything outside the known names is usually legitimate (AV products, corporate proxies,
+            # developer tools), so it is listed for review at low severity.
             $unknownRoots = @()
             $expiringRoots = @()
             $now = Get-Date
             foreach ($cert in $rootCerts) {
                 $subject = [string]$cert.Subject
-                $isKnown = $false
-                foreach ($token in $knownCaTokens) {
-                    if ($subject -like ('*' + $token + '*')) { $isKnown = $true; break }
-                }
-                if (-not $isKnown) { $unknownRoots += $subject }
+                if (-not (Test-KnownRootSubject -Subject $subject)) { $unknownRoots += $subject }
                 if ($cert.NotAfter -gt $now -and $cert.NotAfter -lt $now.AddDays(60)) {
                     $expiringRoots += ('{0} (expires {1})' -f $subject, $cert.NotAfter.ToString('yyyy-MM-dd'))
                 }
@@ -6563,13 +6598,13 @@ function Test-SecurityHealth {
                 $shown = @($unknownRoots | Select-Object -First 6)
                 $suffix = ''
                 if ($unknownRoots.Count -gt $shown.Count) { $suffix = (' (+{0} more)' -f ($unknownRoots.Count - $shown.Count)) }
-                Add-Finding -Severity Medium -Title 'Root certificates that do not belong to known public certificate authorities' `
-                    -Evidence ("{0} of {1} root certificates were not recognized: {2}{3}" -f $unknownRoots.Count, $rootCerts.Count, ($shown -join '; '), $suffix) `
-                    -Impact 'A root certificate in this store can sign valid certificates for any website at all. If one is put there by malware or an insecure proxy, HTTPS traffic can be intercepted. Antivirus products, corporate proxies and developer tools do however also put entirely legitimate certificates here.' `
+                Add-Finding -Severity Low -Title 'Root certificates to review: the name matches no well-known public certificate authority' `
+                    -Evidence ("{0} of {1} root certificates have an unfamiliar name: {2}{3}" -f $unknownRoots.Count, $rootCerts.Count, ($shown -join '; '), $suffix) `
+                    -Impact 'A root certificate in this store can sign valid certificates for any website at all. If one is put there by malware or an insecure proxy, HTTPS traffic can be intercepted. Antivirus products, corporate proxies and developer tools do however also put entirely legitimate certificates here, so an unfamiliar name is a reason to look, not a sign of compromise.' `
                     -Fix 'Open certlm.msc -> Trusted Root Certification Authorities -> Certificates and check that every entry belongs to software you installed yourself.' `
-                    -Confidence Likely
+                    -Confidence Uncertain
             } else {
-                Add-Ok -Message ("All {0} root certificates in the machine store belong to known public certificate authorities." -f $rootCerts.Count)
+                Add-Ok -Message ("All {0} root certificates carry the name of a well-known public certificate authority. Names can be copied, so this does not prove they are genuine." -f $rootCerts.Count)
             }
 
             if ($expiringRoots.Count -gt 0) {
@@ -8357,6 +8392,20 @@ function Test-LoggingHealth {
             continue
         }
 
+        # Only Circular overwrites. A full Retain log drops every new event, and a full AutoBackup log is archived.
+        if ([string]$info.LogMode -eq 'Retain' -and $fillPct -ge 90) {
+            Add-Finding -Severity High -Title ("{0} is full and set not to overwrite" -f $core.Label) `
+                -Evidence ("The file is {0} of a maximum {1} ({2:N0} %) with {3} events, mode Retain." -f (Format-Size -Bytes $fileBytes), (Format-Size -Bytes $maxBytes), $fillPct, ('{0:N0}' -f $info.RecordCount)) `
+                -Impact 'In Retain mode a full log keeps its old events and discards every new one, so nothing that happens from now on is recorded.' `
+                -Fix "Clear or archive the log, or change its mode: eventvwr.msc > right-click the log > Properties > 'Overwrite events as needed'. Requires administrator." `
+                -Confidence Certain
+            continue
+        }
+        if ([string]$info.LogMode -eq 'AutoBackup' -and $fillPct -ge 90) {
+            Add-Ok -Message ("{0} is {1:N0} % full, and in AutoBackup mode a full log is archived instead of overwritten ({2} events)." -f $core.Label, $fillPct, ('{0:N0}' -f $info.RecordCount))
+            continue
+        }
+
         if (-not $hasWrapped) {
             # A log that is nearly empty has either never filled up or was cleared, and
             # those are opposite situations. Saying "no history has been overwritten yet"
@@ -8370,6 +8419,8 @@ function Test-LoggingHealth {
                     -Impact 'A log this short that is nowhere near its size limit did not lose history by rolling over. Either the machine was installed or reset very recently, or the log was cleared - which is one of the first things done to cover tracks after an intrusion.' `
                     -Fix ("If you did not clear it yourself, look for the clear event: Get-WinEvent -FilterHashtable @{{LogName='System'; Id=104}} -MaxEvents 20 for any log, and Id 1102 in the Security log for that one. Both record who did it and when." -f $null) `
                     -Confidence Likely
+            } elseif ($null -eq $freshSpan.Days -and $info.RecordCount -gt 0) {
+                Add-Skip -Message ("{0}: the oldest and newest events could not be read, so how far back it reaches is unknown." -f $core.Label)
             } else {
                 Add-Ok -Message ("{0} has not filled up ({1} of {2} used, {3} events) - no history has been overwritten yet." -f $core.Label, (Format-Size -Bytes $fileBytes), (Format-Size -Bytes $maxBytes), ('{0:N0}' -f $info.RecordCount))
             }
