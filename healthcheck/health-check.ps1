@@ -618,7 +618,9 @@ function Test-SystemHealth {
             Add-Skip -Message 'Activation: found no Windows license with a product key to evaluate.'
         }
         else {
-            $lic = $licenses[0]
+            # More than one row can match after a key change; one active license is enough.
+            $lic = $licenses | Where-Object { [int]$_.LicenseStatus -eq 1 } | Select-Object -First 1
+            if (-not $lic) { $lic = $licenses[0] }
             $status = [int]$lic.LicenseStatus
             $graceDays = [math]::Round(([double]$lic.GracePeriodRemaining) / 1440, 1)
             $licName = [string]$lic.Name
@@ -1053,12 +1055,8 @@ function Test-SystemHealth {
 
     $psMajor = 0
     if ($null -ne $ctx.PSVersion) {
-        try {
-            $psMajor = [int]([version][string]$ctx.PSVersion).Major
-        }
-        catch {
-            $psMajor = 0  # an unexpected version format is treated as "not PowerShell 7"
-        }
+        # A preview build reads "7.5.0-preview.1", which [version] cannot parse.
+        if ([string]$ctx.PSVersion -match '^(\d+)\.') { $psMajor = [int]$Matches[1] }
     }
     if ($psMajor -ge 7) {
         Add-Ok -Message "PowerShell $psVersionText is in use."
@@ -1151,12 +1149,14 @@ function Test-StabilityHealth {
     # Named EventData fields survive schema changes between Windows builds;
     # positional Properties[n] does not.
     $getData = {
-        param($LogEvent, $FieldName)
+        param($LogEvent, $FieldName, $Position = -1)
         try {
             $xml = [xml]$LogEvent.ToXml()
             foreach ($d in $xml.Event.EventData.Data) {
                 if ($d.Name -eq $FieldName) { return [string]$d.'#text' }
             }
+            # Application Error and Application Hang write unnamed data elements, so fall back to the position.
+            if ($Position -ge 0 -and $LogEvent.Properties.Count -gt $Position) { return [string]$LogEvent.Properties[$Position].Value }
             return $null
         } catch {
             # Some providers emit no structured EventData at all.
@@ -1303,7 +1303,8 @@ function Test-StabilityHealth {
         if (-not $code -or $code -eq '0') { $hardResets += $kp }
     }
 
-    $unexpectedCount = $hardResets.Count + $dirtyShutdown.Count
+    # A power cut logs both events, so the larger count is the number of occurrences.
+    $unexpectedCount = [math]::Max($hardResets.Count, $dirtyShutdown.Count)
     if ($unexpectedCount -eq 0) {
         Add-Ok -Message "No unexpected shutdowns (event 41 or 6008) in the last 30 days$windowNote."
     } else {
@@ -1373,7 +1374,7 @@ function Test-StabilityHealth {
     if ($appEvents.Count -eq 0) {
         Add-Ok -Message 'No application crashes or hangs in the Application log in the last 14 days.'
     } else {
-        $byApp = @($appEvents | Group-Object { & $getData $_ 'AppName' } |
+        $byApp = @($appEvents | Group-Object { & $getData $_ 'AppName' 0 } |
             Sort-Object Count -Descending)
         # Only an app that fails repeatedly is worth its own finding; a single
         # crash in two weeks is normal on any machine.
@@ -1382,7 +1383,7 @@ function Test-StabilityHealth {
         foreach ($offender in $repeatOffenders) {
             $appName = $offender.Name
             if (-not $appName) { $appName = 'unknown program' }
-            $modules = @($offender.Group | ForEach-Object { & $getData $_ 'ModuleName' } |
+            $modules = @($offender.Group | ForEach-Object { if ($_.Id -eq 1000) { & $getData $_ 'ModuleName' 3 } } |
                 Where-Object { $_ } | Group-Object | Sort-Object Count -Descending |
                 Select-Object -First 2 | ForEach-Object { $_.Name })
             $moduleText = ''
@@ -2607,7 +2608,8 @@ function Test-StorageHealth {
     $srOff = (($null -ne $srDisabled -and $srDisabled -eq 1) -or ($null -ne $srInterval -and $srInterval -eq 0))
 
     $restorePoints = @()
-    try { $restorePoints = @(Get-ComputerRestorePoint -ErrorAction Stop) } catch {
+    $restoreListed = $false
+    try { $restorePoints = @(Get-ComputerRestorePoint -ErrorAction Stop); $restoreListed = $true } catch {
         # Not available without admin, and not present on Server SKUs.
         $restorePoints = @()
     }
@@ -2640,10 +2642,12 @@ function Test-StorageHealth {
             -Confidence 'Likely'
     } elseif ($restorePoints.Count -eq 0 -and -not $script:Ctx.IsAdmin) {
         Add-Skip -Message 'Restore points: administrator is required to list them.'
+    } elseif (-not $restoreListed) {
+        Add-Skip -Message 'Restore points: Get-ComputerRestorePoint is not available here (PowerShell 7 does not have it), so they could not be listed.'
     } elseif ($restorePoints.Count -eq 0) {
-        Add-Finding -Severity 'Low' -Title 'System Restore is on, but there are no restore points' `
+        Add-Finding -Severity 'Low' -Title 'There are no System Restore points' `
             -Evidence 'Get-ComputerRestorePoint returned zero points' `
-            -Impact 'Protection is formally active, but there is nothing to roll back to.' `
+            -Impact 'Whether or not protection is switched on, there is nothing to roll back to.' `
             -Fix 'Create one manually: Control Panel > System > System Protection > Create.' `
             -Confidence 'Likely'
     } else {
@@ -4247,7 +4251,7 @@ function Test-PowerHealth {
         if ($battery) {
             $charge = $battery.EstimatedChargeRemaining
             $status = $battery.BatteryStatus
-            $onBattery = ("$status" -eq '1')
+            $onBattery = ("$status" -in '1', '4', '5')   # 4 = low and 5 = critical are discharging too
             $runTime = $battery.EstimatedRunTime
             $runText = 'unknown'
             # 71582788 minutes is the ACPI "unlimited / running on AC" sentinel, not an error
@@ -4255,7 +4259,7 @@ function Test-PowerHealth {
                 $runText = "$([math]::Round([int64]$runTime / 60.0, 1)) hours"
             }
             if ($onBattery) {
-                Add-Finding -Severity Info -Title 'The machine is running on battery right now' -Evidence "Charge level $charge %, BatteryStatus = 1 (discharging), estimated remaining runtime: $runText" -Impact 'Measurements of performance, frequency and temperature taken now are affected by the power saving that applies on battery.' -Fix 'No action. Run the report on AC power if you want to compare performance numbers.' -Confidence Certain
+                Add-Finding -Severity Info -Title 'The machine is running on battery right now' -Evidence "Charge level $charge %, BatteryStatus = $status (discharging), estimated remaining runtime: $runText" -Impact 'Measurements of performance, frequency and temperature taken now are affected by the power saving that applies on battery.' -Fix 'No action. Run the report on AC power if you want to compare performance numbers.' -Confidence Certain
             } else {
                 Add-Ok -Message "The machine is running on AC power (BatteryStatus = $status), charge level $charge %."
             }
@@ -4497,7 +4501,7 @@ function Test-NetworkHealth {
     $isLocalAddress = {
         param([string]$Address)
         if ([string]::IsNullOrWhiteSpace($Address)) { return $true }
-        return ($Address -match '^(0\.0\.0\.0$|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|::1$|fe80:|fd|fc)')
+        return ($Address -match '^(0\.0\.0\.0$|127\.|10\.|192\.168\.|169\.254\.|172\.(1[6-9]|2[0-9]|3[01])\.|::1$|::$|0:0:0:0:0:0:0:[01]$|fe80:|fd|fc)')
     }
 
     # Loopback and tunnel pseudo-adapters show up as physical on machines with
@@ -4567,9 +4571,9 @@ function Test-NetworkHealth {
                 # Rated speed is only available from the model name. Order matters:
                 # "2.5GbE" also contains "GbE", so the wider patterns come last.
                 $ratedMbps = 0
-                if ($desc -match '10\s*-?\s*(G|Gb|Gbit|GbE|Gigabit)\b') { $ratedMbps = 10000 }
-                elseif ($desc -match '2\.5\s*-?\s*(G|Gb|Gbit|GbE|Gigabit)') { $ratedMbps = 2500 }
-                elseif ($desc -match '5\s*-?\s*(G|Gb|Gbit|GbE|Gigabit)\b') { $ratedMbps = 5000 }
+                if ($desc -match '(?<![\w.])10\s*-?\s*(G|Gb|Gbit|GbE|Gigabit)\b') { $ratedMbps = 10000 }
+                elseif ($desc -match '(?<![\w.])2\.5\s*-?\s*(G|Gb|Gbit|GbE|Gigabit)') { $ratedMbps = 2500 }
+                elseif ($desc -match '(?<![\w.])5\s*-?\s*(G|Gb|Gbit|GbE|Gigabit)\b') { $ratedMbps = 5000 }
                 elseif ($desc -match 'FE Family|Fast Ethernet|10/100') { $ratedMbps = 100 }
                 elseif ($desc -match '(GbE|Gigabit|1000BASE)') { $ratedMbps = 1000 }
 
@@ -4728,6 +4732,7 @@ function Test-NetworkHealth {
         Add-Skip -Message "$($publicRules.Count) enabled inbound ALLOW rules apply to the Public profile, but the program paths were not looked up (-Fast is set)."
     } else {
         $userWritable = @()
+        $lookupFailed = $false
         try {
             $ruleTitles = @{}
             foreach ($rule in $publicRules) { $ruleTitles[$rule.Name] = $rule.DisplayName }
@@ -4745,9 +4750,12 @@ function Test-NetworkHealth {
         } catch {
             # Application filters are not retrievable for every GPO-delivered rule.
             $userWritable = @()
+            $lookupFailed = $true
         }
 
-        if ($userWritable.Count -gt 0) {
+        if ($lookupFailed) {
+            Add-Skip -Message 'The program paths of the Public inbound rules could not be read, so they were not checked for user-writable folders.'
+        } elseif ($userWritable.Count -gt 0) {
             $shown = @($userWritable | Select-Object -First 6)
             $more = ''
             if ($userWritable.Count -gt 6) { $more = " (+$($userWritable.Count - 6) more)" }
@@ -5155,7 +5163,7 @@ function Test-NetworkHealth {
         $custom = @($hostsEntries | Where-Object {
                 $_.Name -notmatch '^(localhost|::1)$' -and $_.Name -notmatch '\.docker\.internal$'
             })
-        $securityDomains = 'windowsupdate|update\.microsoft|download\.microsoft|wustat\.windows|definitionupdates|wdcp(alt)?\.microsoft|smartscreen|avast|avg\.com|avira|bitdefender|eset\.com|kaspersky|mcafee|malwarebytes|norton(security)?\.com|symantec|sophos|trendmicro|virustotal|sysinternals|clamav|drweb|f-secure|comodo|emsisoft'
+        $securityDomains = 'windowsupdate|update\.microsoft|download\.microsoft|wustat\.windows|definitionupdates|wdcp(alt)?\.microsoft|smartscreen|avast|(^|\.)avg\.com$|avira|bitdefender|(^|\.)eset\.com$|kaspersky|mcafee|malwarebytes|norton(security)?\.com|symantec|sophos|trendmicro|virustotal|sysinternals|clamav|drweb|f-secure|comodo|emsisoft'
         $blockedSecurity = @($custom | Where-Object { $_.Name -match $securityDomains })
         $remoteRedirects = @($custom | Where-Object { -not (& $isLocalAddress $_.Address) })
 
@@ -5358,10 +5366,17 @@ function Test-NetworkHealth {
             $shareText = (@($shares | Select-Object -First 6 | ForEach-Object { "$($_.Name) -> $($_.Path)" }) -join '; ')
             # Everyone-readable is the case worth separating out.
             $openShares = @()
+            # Account names are localized ("Alle", "BUILTIN\Brukere"), so compare the SIDs of Everyone, Authenticated Users and Users.
+            $isBroadAccount = {
+                param($Name)
+                try { $sid = ([Security.Principal.NTAccount][string]$Name).Translate([Security.Principal.SecurityIdentifier]).Value }
+                catch { return ([string]$Name -match '(?i)^(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users)$') }
+                return (@('S-1-1-0', 'S-1-5-11', 'S-1-5-32-545') -contains $sid)
+            }
             foreach ($share in $shares) {
                 try {
                     $access = @(Get-SmbShareAccess -Name $share.Name -ErrorAction Stop |
-                            Where-Object { $_.AccountName -match '(?i)^(Everyone|BUILTIN\\Users|NT AUTHORITY\\Authenticated Users)$' -and [string]$_.AccessControlType -eq 'Allow' })
+                            Where-Object { [string]$_.AccessControlType -eq 'Allow' -and (& $isBroadAccount $_.AccountName) })
                     if ($access.Count -gt 0) { $openShares += "$($share.Name) ($(($access | ForEach-Object { $_.AccountName }) -join ', '))" }
                 } catch {
                     Write-Verbose -Message ("Share permissions for {0} could not be read: {1}" -f $share.Name, $_.Exception.Message)
@@ -5390,6 +5405,7 @@ function Test-NetworkHealth {
     if (Get-Command -Name netsh -CommandType Application -ErrorAction SilentlyContinue) {
         try {
             $portproxyRaw = & netsh interface portproxy show all 2>&1 | Out-String
+            if ($LASTEXITCODE -ne 0) { throw 'netsh failed' }
             # Match address/port quadruples, which is language-independent - the table
             # headings are translated but the rows are addresses and numbers.
             $portproxyRows = @([regex]::Matches($portproxyRaw, '(?m)^\s*(\S+)\s+(\d{1,5})\s+(\S+)\s+(\d{1,5})\s*$') |
@@ -5628,7 +5644,8 @@ function Test-SecurityHealth {
 
         # Signature age: 0-1 day is normal, more than 3 days means the updates have stalled.
         $sigAge = $null
-        if ($null -ne $mpStatus.AntivirusSignatureAge) { $sigAge = [int]$mpStatus.AntivirusSignatureAge }
+        # The age is a UInt32, and 4294967295 (never updated) does not fit [int].
+        if ($null -ne $mpStatus.AntivirusSignatureAge -and [uint64]$mpStatus.AntivirusSignatureAge -lt 10000) { $sigAge = [int]$mpStatus.AntivirusSignatureAge }
         if ($null -ne $sigAge -and $sigAge -lt 10000) {
             $sigDate = ''
             if ($mpStatus.AntivirusSignatureLastUpdated) { $sigDate = ' (last updated {0})' -f ([datetime]$mpStatus.AntivirusSignatureLastUpdated).ToString('yyyy-MM-dd HH:mm') }
@@ -6843,7 +6860,7 @@ function Test-SecurityHealth {
         foreach ($entry in $lsaValue) {
             $trimmed = ([string]$entry).Trim()
             if ([string]::IsNullOrWhiteSpace($trimmed)) { continue }
-            if ($lsaExpected[$lsaName] -notcontains $trimmed.ToLower()) { $lsaHits += "$lsaName -> $trimmed" }
+            if ($lsaExpected[$lsaName] -notcontains $trimmed.ToLowerInvariant()) { $lsaHits += "$lsaName -> $trimmed" }
         }
     }
     if ($lsaHits.Count -gt 0) {
@@ -6914,9 +6931,9 @@ function Test-SecurityHealth {
             if ($detections.Count -eq 0) {
                 Add-Ok -Message 'Defender has no recorded threat detections on this machine.'
             } else {
-                # ThreatStatusID: 2 = Quarantined, 3 = Removed, 6 = Cleaned are resolved.
-                # 1 = Detected and 4 = Cleaned-failed / still present are not.
-                $unresolved = @($detections | Where-Object { @(2, 3, 6) -notcontains [int]$_.ThreatStatusID })
+                # ThreatStatusID: 2 = Cleaned, 3 = Quarantined, 4 = Removed and 6 = Blocked are resolved.
+                # 1 = Detected, 5 = Allowed and the 10x failure states are not.
+                $unresolved = @($detections | Where-Object { @(2, 3, 4, 6) -notcontains [int]$_.ThreatStatusID })
                 $recent = @($detections | Sort-Object InitialDetectionTime -Descending | Select-Object -First 3 |
                         ForEach-Object { "$($_.InitialDetectionTime) status $($_.ThreatStatusID)" })
                 if ($unresolved.Count -gt 0) {
@@ -7359,6 +7376,8 @@ function Test-PrivacyHealth {
 
     if ($subTotal -lt 0) {
         Add-Skip -Message 'The ContentDeliveryManager key does not exist - suggestions and tailored content could not be read'
+    } elseif ($subTotal -eq 0 -and $suggestOn.Count -eq 0 -and $null -eq (Get-RegValue -Path $cdmPath -Name 'SilentInstalledAppsEnabled')) {
+        Add-Skip -Message 'App suggestions: the ContentDeliveryManager key sets no suggestion flags, so Windows uses its defaults and the state could not be read.'
     } elseif ($suggestOn.Count -gt 0 -or $subOn -gt 0) {
         Add-Finding -Severity 'Low' -Title 'Tailored content and app suggestions are active' `
             -Evidence "$subOn of $subTotal SubscribedContent flags are on$(if ($suggestOn.Count) { ", and these are 1: $($suggestOn -join ', ')" } else { '' })." `
@@ -8915,6 +8934,11 @@ function Test-LoggingHealth {
             $deepBlueFindings = @()
             $deepBlueFailures = @()
             foreach ($logName in 'security', 'system', 'powershell') {
+                # The child exits 0 when the log is denied, which would read as a clean result.
+                if ($logName -eq 'security' -and -not $script:Ctx.IsAdmin) {
+                    $deepBlueFailures += 'security (the Security log needs an elevated run)'
+                    continue
+                }
                 Write-Host ("    running DeepBlueCLI against the {0} log..." -f $logName) -ForegroundColor DarkGray
                 # Its own output is objects; Format-List gives stable text without needing
                 # to guess property names that differ between its releases.

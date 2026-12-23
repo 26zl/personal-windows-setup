@@ -366,3 +366,46 @@ Describe 'Lookup tables' {
         $offenders | Should -BeNullOrEmpty -Because 'integer-keyed [ordered] tables index by position, so use a plain @{} hashtable'
     }
 }
+
+Describe 'Event and version handling' {
+    It 'reads unnamed event data by position' {
+        $assignment = $script:Ast.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$getData' }, $true) |
+            Select-Object -First 1
+        $block = [scriptblock]::Create($assignment.Right.Extent.Text.Trim().Trim('{', '}'))
+        $fakeEvent = [pscustomobject]@{
+            Properties = @([pscustomobject]@{ Value = 'app.exe' }, [pscustomobject]@{ Value = '1.0' }, [pscustomobject]@{ Value = 'x' }, [pscustomobject]@{ Value = 'mod.dll' })
+        }
+        $fakeEvent | Add-Member -MemberType ScriptMethod -Name ToXml -Value { '<Event><EventData><Data>app.exe</Data><Data>1.0</Data></EventData></Event>' }
+        & $block $fakeEvent 'AppName' 0 | Should -Be 'app.exe'
+        & $block $fakeEvent 'ModuleName' 3 | Should -Be 'mod.dll'
+        & $block $fakeEvent 'ModuleName' | Should -BeNullOrEmpty
+    }
+
+    It 'counts one power loss once when it logs both Kernel-Power 41 and event 6008' {
+        $script:Raw | Should -Match '\$unexpectedCount = \[math\]::Max\(\$hardResets\.Count, \$dirtyShutdown\.Count\)'
+    }
+
+    It 'reads the PowerShell major version from a preview build too' {
+        $script:Raw | Should -Not -Match '\[version\]\[string\]\$ctx\.PSVersion'
+    }
+
+    It 'treats the machine as activated when any matching Windows license row is active' {
+        $script:Raw | Should -Match '\$licenses \| Where-Object \{ \[int\]\$_\.LicenseStatus -eq 1 \}'
+    }
+}
+
+Describe 'Delegated audit without elevation' {
+    It 'does not let DeepBlueCLI report a clean Security log it was not allowed to read' {
+        $script:Raw | Should -Match "(?s)\`$logName -eq 'security' -and -not \`$script:Ctx\.IsAdmin.{0,200}\`$deepBlueFailures \+="
+    }
+    It 'treats an account name by SID, so a localized Everyone is still found' {
+        $script:Raw | Should -Match "'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545'"
+    }
+    It 'counts a low or critical battery as running on battery' {
+        $script:Raw | Should -Match ([regex]::Escape('$onBattery = ("$status" -in ''1'', ''4'', ''5'')'))
+    }
+    It 'does not skip the System Restore point check silently when the cmdlet is missing' {
+        $script:Raw | Should -Match 'Get-ComputerRestorePoint is not available here'
+    }
+}
