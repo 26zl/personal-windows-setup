@@ -46,7 +46,8 @@ Import-Module (./.github/scripts/Install-PinnedModule.ps1 -Name PSScriptAnalyzer
 Invoke-ScriptAnalyzer -Path . -Recurse -Settings ./PSScriptAnalyzerSettings.psd1
 
 # Contract tests for setup.ps1, the health check, the hardening pass and the
-# Dev Drive setup.
+# Dev Drive setup, and that every SHA-256 pin matches its file. Run this after
+# any edit to a pinned script.
 # They parse the scripts, not run them.
 Import-Module (./.github/scripts/Install-PinnedModule.ps1 -Name Pester -Version 5.7.1 -Sha256 4A27904C6814A5FBE4758F8E49861F6A1994AEE77B71165A5C43C0371BA6C580)
 Invoke-Pester -Path . -Output Detailed
