@@ -190,6 +190,14 @@ function Test-NotDevDrive {
     $FileSystem -ne 'ReFS'
 }
 
+function Get-VhdProblem {
+    # Why an attached VHDX has no usable volume, or $null when it looks fine. Nothing here formats it.
+    param([int]$PartitionCount, [string]$FileSystem)
+    if ($PartitionCount -eq 0) { return 'has no partition, so an earlier run stopped before the disk was prepared' }
+    if (-not $FileSystem -or $FileSystem -eq 'RAW') { return 'has a partition without a file system, so an earlier run stopped before it was formatted' }
+    $null
+}
+
 function Test-SamePath {
     param([string]$A, [string]$B)
     if (-not $A -or -not $B) { return $false }
@@ -339,7 +347,10 @@ function Get-GitSnapshot {
 }
 
 function Get-ForeignEntry {
-    # Paths in $Destination that $Source lacks, at any depth; robocopy /MIR deletes them, except under node_modules, which it skips.
+    # What robocopy /MIR would destroy in $Destination, at any depth: paths $Source lacks, files edited
+    # there after the original was (robocopy copies the older source over them), and folders that cannot
+    # be read. node_modules is skipped, as robocopy skips it, and so is git's own .git\index, which
+    # git rewrites on a plain 'git status' in the copy.
     param([string]$Source, [string]$Destination)
     if (-not (Test-Path -LiteralPath $Destination -PathType Container)) { return @() }
     $found = New-Object System.Collections.Generic.List[string]
@@ -348,11 +359,26 @@ function Get-ForeignEntry {
     while ($stack.Count -gt 0) {
         $relative = $stack.Pop()
         $folder = if ($relative) { Join-Path $Destination $relative } else { $Destination }
-        foreach ($item in @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction SilentlyContinue)) {
+        try { $items = @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction Stop) }
+        catch { $found.Add(('{0} (cannot be read: {1})' -f $(if ($relative) { $relative } else { $Destination }), $_.Exception.Message)); continue }
+        foreach ($item in $items) {
             if ($item.Name -eq 'node_modules') { continue }
             $path = if ($relative) { Join-Path $relative $item.Name } else { $item.Name }
-            if (-not (Test-Path -LiteralPath (Join-Path $Source $path))) { $found.Add($path); continue }
-            if ($item.PSIsContainer -and -not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($path) }
+            $original = Join-Path $Source $path
+            if (-not (Test-Path -LiteralPath $original)) { $found.Add($path); continue }
+            if ($item.PSIsContainer) {
+                if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($path) }
+                continue
+            }
+            if ($path -match '(^|[\\/])\.git[\\/](modules[\\/].+[\\/])?index$') { continue }
+            # Two seconds of slack for file systems that store coarser times.
+            $older = Get-Item -LiteralPath $original -Force -ErrorAction SilentlyContinue
+            if (-not $older -or $older.PSIsContainer -or $item.LastWriteTimeUtc -le $older.LastWriteTimeUtc.AddSeconds(2)) { continue }
+            try {
+                $same = $item.Length -eq $older.Length -and
+                (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash
+            } catch { $same = $false }
+            if (-not $same) { $found.Add("$path (newer on the Dev Drive)") }
         }
     }
     @($found)
@@ -723,7 +749,7 @@ function Move-ProjectFolder {
     if (-not $PSCmdlet.ShouldProcess($Source, "copy to $Destination, check it, rename the original to $backup and leave a link")) { return }
     # The copy mirrors $Source, so work that exists only on the Dev Drive would be deleted.
     $foreign = @(Get-ForeignEntry -Source $item.FullName -Destination $Destination)
-    if ($foreign.Count) { throw "$Destination holds entries that $Source does not have, and the copy would delete them: $(($foreign | Select-Object -First 10) -join ', ')$(if ($foreign.Count -gt 10) { " and $($foreign.Count - 10) more" }). Move them out of $Destination and run this again; nothing was copied." }
+    if ($foreign.Count) { throw "$Destination holds work the copy would delete or overwrite (entries $Source does not have, files edited there after the original, folders that cannot be read): $(($foreign | Select-Object -First 10) -join ', ')$(if ($foreign.Count -gt 10) { " and $($foreign.Count - 10) more" }). Move them out of $Destination and run this again; nothing was copied." }
 
     Write-Detail "copying $Source to $Destination (node_modules is left out; reinstall it from the lockfile)"
     $output = & robocopy.exe $Source $Destination /MIR /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /MT:16 /NP /NFL /NDL 2>&1
@@ -863,7 +889,16 @@ function Invoke-DevDriveSetup {
         $disk = Mount-DevDriveVhd -Path $vhd
         if ($disk) { $letter = [string](Get-Partition -DiskNumber $disk.Number | Where-Object DriveLetter | Select-Object -First 1).DriveLetter }
         if (-not $letter -and $WhatIfPreference) { $letter = if ($DriveLetter) { $DriveLetter.ToUpperInvariant() } else { '?' } }
-        if (-not $letter) { throw "$vhd is attached but its volume has no drive letter; give it one in Disk Management or pass -DriveLetter" }
+        if (-not $letter) {
+            $problem = $null
+            if ($disk) {
+                $partitions = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
+                $volume = $partitions | ForEach-Object { Get-Volume -Partition $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+                $problem = Get-VhdProblem -PartitionCount $partitions.Count -FileSystem ([string]$volume.FileSystem)
+            }
+            if ($problem) { throw "$vhd is attached but $problem. Nothing was formatted. Either delete the file (after detaching it in Disk Management) and run this again to start over, or format it yourself with Format-Volume -DevDrive and run this again." }
+            throw "$vhd is attached but its volume has no drive letter; give it one in Disk Management or pass -DriveLetter"
+        }
     }
 
     $created = $false
