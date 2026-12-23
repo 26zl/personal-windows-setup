@@ -373,7 +373,9 @@ function Get-ForeignEntry {
             if ($path -match '(^|[\\/])\.git[\\/](modules[\\/].+[\\/])?index$') { continue }
             # Two seconds of slack for file systems that store coarser times.
             $older = Get-Item -LiteralPath $original -Force -ErrorAction SilentlyContinue
-            if (-not $older -or $older.PSIsContainer -or $item.LastWriteTimeUtc -le $older.LastWriteTimeUtc.AddSeconds(2)) { continue }
+            if (-not $older) { $found.Add("$path (the original cannot be read)"); continue }
+            if ($older.PSIsContainer) { $found.Add("$path (a file here, but a folder in the original)"); continue }
+            if ($item.LastWriteTimeUtc -le $older.LastWriteTimeUtc.AddSeconds(2)) { continue }
             try {
                 $same = $item.Length -eq $older.Length -and
                 (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash
@@ -732,6 +734,19 @@ function Set-TreeOwner {
     if ($failed) { Write-Note "$failed item(s) under $Root kept their old owner" }
 }
 
+function Copy-LateChange {
+    # The last pass, for anything written between the copy and the switch. The switch is already
+    # done, so a failure is a note and not an error: the newer files may then exist only in $From.
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$From, [string]$To)
+    $ErrorActionPreference = 'Continue'
+    if (-not $PSCmdlet.ShouldProcess($To, "copy files newer than the copy from $From")) { return }
+    $null = & robocopy.exe $From $To /E /XO /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /NP /NFL /NDL 2>&1
+    if ($LASTEXITCODE -ge 8) {
+        Write-Note "the last copy of files changed during the move failed (robocopy exit $LASTEXITCODE). Anything written in the last seconds may exist only in $From; compare $From with $To before you delete $From."
+    }
+}
+
 function Move-ProjectFolder {
     # Copies $Source to $Destination without node_modules, checks the copy, renames $Source to a
     # backup on its own drive and leaves a directory junction at the old path.
@@ -790,7 +805,7 @@ function Move-ProjectFolder {
         throw "could not link $Source to ${Destination}: $reason"
     }
     # Anything written in the seconds between the copy and the switch.
-    $null = & robocopy.exe $backup $Destination /E /XO /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /NP /NFL /NDL 2>&1
+    Copy-LateChange -From $backup -To $Destination
     Write-Detail "the original is kept in $backup; delete it once everything works"
     $needs = @(Get-ChildItem -LiteralPath $backup -Recurse -Depth 3 -Directory -Filter node_modules -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '\\node_modules\\.*node_modules$' -and $_.FullName -notmatch '\\\.next\\' } |

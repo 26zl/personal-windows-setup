@@ -475,6 +475,65 @@ Describe 'A VHDX left unformatted by a stopped run' {
     }
 }
 
+Describe 'Projects already on the Dev Drive, original changed shape' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Get-ForeignEntry' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'refuses a file where the original is now a folder' {
+        $src = Join-Path $TestDrive 'shape-src'
+        $dst = Join-Path $TestDrive 'shape-dst'
+        $null = New-Item -ItemType Directory -Path (Join-Path $src 'a.txt'), $dst -Force
+        [IO.File]::WriteAllText((Join-Path $dst 'a.txt'), 'work')
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Match 'a\.txt .*folder'
+    }
+
+    It 'refuses a file whose original cannot be read' {
+        $src = Join-Path $TestDrive 'unread-src'
+        $dst = Join-Path $TestDrive 'unread-dst'
+        $null = New-Item -ItemType Directory -Path $src, $dst -Force
+        [IO.File]::WriteAllText((Join-Path $src 'a.txt'), 'x')
+        [IO.File]::WriteAllText((Join-Path $dst 'a.txt'), 'x')
+        Mock Get-Item { $null } -ParameterFilter { $LiteralPath -like '*unread-src*a.txt' }
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Match 'a\.txt .*cannot be read'
+    }
+}
+
+Describe 'The last copy before the old folder is given up' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Copy-LateChange' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+        $script:Notes = New-Object System.Collections.Generic.List[string]
+        function Write-Note { param([string]$Text) $script:Notes.Add($Text) }
+    }
+
+    It 'says where the newest files may be when robocopy fails, and does not throw' {
+        function robocopy.exe { $global:LASTEXITCODE = 8 }
+        $script:Notes.Clear()
+        { Copy-LateChange -From 'D:\backup' -To 'X:\Prosjekter' } | Should -Not -Throw
+        $script:Notes.Count | Should -Be 1
+        $script:Notes[0] | Should -Match 'D:\\backup'
+        $script:Notes[0] | Should -Match 'compare'
+    }
+
+    It 'stays quiet when robocopy succeeds or only copies files' {
+        function robocopy.exe { $global:LASTEXITCODE = 1 }
+        $script:Notes.Clear()
+        Copy-LateChange -From 'D:\backup' -To 'X:\Prosjekter'
+        $script:Notes.Count | Should -Be 0
+    }
+
+    It 'is what Move-ProjectFolder calls after the switch' {
+        $move = $script:Functions | Where-Object { $_.Name -eq 'Move-ProjectFolder' }
+        $move.Body.Extent.Text | Should -Match 'Copy-LateChange -From \$backup -To \$Destination'
+    }
+}
+
 Describe 'Dev Drive check without English fsutil output' {
     It 'rejects only a volume that is known not to be a Dev Drive, or an unreadable one that is not ReFS' -ForEach @(
         @{ Known = $true; Fs = 'NTFS'; Expected = $false }
