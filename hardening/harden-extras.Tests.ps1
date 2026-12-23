@@ -130,3 +130,23 @@ Describe 'Quarantine retention' {
         }
     }
 }
+
+Describe 'Change record' {
+    It 'saves the values before the change even when the transcript cannot start' {
+        # A session that already transcribes makes Start-Transcript throw; that must not skip the before-values file.
+        $function = $script:HardenAst.FindAll(
+            { param($n) $n -is [System.Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Start-ChangeRecord' }, $true) |
+            Select-Object -First 1
+        $tries = @($function.FindAll({ param($n) $n -is [System.Management.Automation.Language.TryStatementAst] }, $true))
+        $transcript = @($tries | Where-Object { $_.Body.Extent.Text -match 'Start-Transcript' })
+        $before = @($tries | Where-Object { $_.Body.Extent.Text -match '\.Before\b' -and $_.Body.Extent.Text -match 'WriteAllText' })
+        $transcript.Count | Should -Be 1
+        $before.Count | Should -Be 1
+        $transcript[0].Body.Extent.Text | Should -Not -Match 'WriteAllText'
+        $before[0].Body.Extent.Text | Should -Not -Match 'Start-Transcript'
+    }
+
+    It 'stops only a transcript it started' {
+        $script:HardenAst.Extent.Text | Should -Match 'if \(\$script:ChangeRecord\.Transcribing\)'
+    }
+}

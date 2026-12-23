@@ -21,7 +21,7 @@ BeforeAll {
 
     # The pure helpers, defined here without running the script.
     foreach ($name in 'Select-DriveLetter', 'ConvertFrom-DevDriveQuery', 'Merge-FilterList', 'Get-UpdatedPathValue',
-        'Get-MavenOptsValue', 'Get-CacheMap', 'Test-SamePath', 'Test-PathOnDrive', 'Get-BackupPath') {
+        'Get-MavenOptsValue', 'Get-CacheMap', 'Test-SamePath', 'Test-PathOnDrive', 'Get-BackupPath', 'Test-NotDevDrive') {
         $definition = $script:Functions | Where-Object { $_.Name -eq $name }
         . ([scriptblock]::Create($definition.Extent.Text))
     }
@@ -346,6 +346,68 @@ Describe 'Projects already on the Dev Drive' {
         $found.Count | Should -Be 2
         $found | Should -Contain 'new-project'
         $found | Should -Contain '.env.local'
+    }
+}
+
+Describe 'Projects already on the Dev Drive, nested' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Get-ForeignEntry' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'finds work that exists only inside a project both folders have' {
+        $src = Join-Path $TestDrive 'orig3'
+        $dst = Join-Path $TestDrive 'dev3'
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path $src 'app') 'src') 'main.c') -Force
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path $dst 'app') 'src') 'main.c') -Force
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path $dst 'app') 'src') 'new.c') -Force
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path (Join-Path $dst 'app') 'node_modules') 'x') 'i.js') -Force
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Be (Join-Path (Join-Path 'app' 'src') 'new.c')
+    }
+}
+
+Describe 'Dev Drive check without English fsutil output' {
+    It 'rejects only a volume that is known not to be a Dev Drive, or an unreadable one that is not ReFS' -ForEach @(
+        @{ Known = $true; Fs = 'NTFS'; Expected = $false }
+        @{ Known = $false; Fs = 'ReFS'; Expected = $true }
+        @{ Known = $null; Fs = 'ReFS'; Expected = $false }
+        @{ Known = $null; Fs = 'NTFS'; Expected = $true }
+    ) {
+        Test-NotDevDrive -IsDevDrive $Known -FileSystem $Fs | Should -Be $Expected
+    }
+
+    It 'does not overwrite the allowed filter list when it could not be read' {
+        foreach ($name in 'Set-DevDriveFilter', 'Merge-FilterList', 'Invoke-DevDriveQuery') {
+            . ([scriptblock]::Create(($script:Functions | Where-Object { $_.Name -eq $name }).Extent.Text))
+        }
+        function Write-Note { param([string]$Text) $null = $Text }
+        function Write-Detail { param([string]$Text) $null = $Text }
+        Mock Invoke-DevDriveQuery { [pscustomobject]@{ Enabled = $null; AllowedFilters = $null } }
+        Mock Merge-FilterList { throw 'the unread list must not be merged and written back' }
+        { Set-DevDriveFilter -Wanted @('WdFilter') } | Should -Not -Throw
+        Should -Invoke Merge-FilterList -Times 0
+    }
+}
+
+Describe 'Diskpart script encoding' {
+    It 'refuses a VHDX path diskpart would read wrongly' {
+        . ([scriptblock]::Create(($script:Functions | Where-Object { $_.Name -eq 'New-DevDriveVhd' }).Extent.Text))
+        { New-DevDriveVhd -Path ('D:\Pr' + [char]0xF8 + 'sjekter\DevDrive.vhdx') -SizeGB 50 -WhatIf } | Should -Throw '*non-ASCII*'
+    }
+}
+
+Describe 'A failed junction after the rename' {
+    It 'puts the original folder back' {
+        $move = $script:Functions | Where-Object { $_.Name -eq 'Move-ProjectFolder' }
+        $junction = @($move.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -eq 'New-Item' -and $n.Extent.Text -match 'Junction' }, $true))
+        $junction.Count | Should -Be 1
+        $try = $junction[0].Parent
+        while ($try -and $try -isnot [System.Management.Automation.Language.TryStatementAst]) { $try = $try.Parent }
+        $try | Should -Not -BeNullOrEmpty
+        $try.CatchClauses[0].Body.Extent.Text | Should -Match '\[IO\.Directory\]::Move\(\$backup'
     }
 }
 
