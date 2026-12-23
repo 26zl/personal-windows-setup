@@ -406,7 +406,7 @@ Describe 'Delegated audit without elevation' {
         $script:Raw | Should -Match ([regex]::Escape('$onBattery = ("$status" -in ''1'', ''4'', ''5'')'))
     }
     It 'does not skip the System Restore point check silently when the cmdlet is missing' {
-        $script:Raw | Should -Match 'Get-ComputerRestorePoint is not available here'
+        $script:Raw | Should -Match 'Get-ComputerRestorePoint is missing in PowerShell 7'
     }
 }
 
@@ -524,5 +524,9 @@ Describe 'Behaviour seen on a real Windows Server 2025 run' {
 
     It 'prints the volume letter once in the BitLocker evidence' {
         $script:Raw | Should -Not -Match 'System volume \{0\}: protection off'
+    }
+
+    It 'does not blame PowerShell 7 when restore points cannot be listed on Windows PowerShell' {
+        $script:Raw | Should -Not -Match 'PowerShell 7 does not have it'
     }
 }

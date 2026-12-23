@@ -2661,7 +2661,7 @@ function Test-StorageHealth {
     } elseif ($restorePoints.Count -eq 0 -and -not $script:Ctx.IsAdmin) {
         Add-Skip -Message 'Restore points: administrator is required to list them.'
     } elseif (-not $restoreListed) {
-        Add-Skip -Message 'Restore points: Get-ComputerRestorePoint is not available here (PowerShell 7 does not have it), so they could not be listed.'
+        Add-Skip -Message 'Restore points: they could not be listed (Get-ComputerRestorePoint is missing in PowerShell 7 and unsupported on Windows Server).'
     } elseif ($restorePoints.Count -eq 0) {
         Add-Finding -Severity 'Low' -Title 'There are no System Restore points' `
             -Evidence 'Get-ComputerRestorePoint returned zero points' `
