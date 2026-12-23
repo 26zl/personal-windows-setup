@@ -448,7 +448,9 @@ Describe 'Projects already on the Dev Drive, edited there' {
         $srcFiles = Get-ChildItem -LiteralPath $src -Recurse -File -Force
         foreach ($f in $srcFiles) {
             $copy = Join-Path $dst $f.FullName.Substring($src.Length).TrimStart('\', '/')
-            (Get-Item -LiteralPath $copy -Force).LastWriteTimeUtc = $f.LastWriteTimeUtc
+            $target = Get-Item -LiteralPath $copy -Force
+            $target.IsReadOnly = $false   # git writes its objects read-only
+            $target.LastWriteTimeUtc = $f.LastWriteTimeUtc
         }
         git -c safe.directory='*' -C $dst status --porcelain 2>$null | Out-Null
         @(Get-ForeignEntry -Source $src -Destination $dst) | Should -BeNullOrEmpty
