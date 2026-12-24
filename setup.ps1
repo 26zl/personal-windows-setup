@@ -71,10 +71,10 @@ $devDriveScriptSha256 = '9A388C8E070CB697466CD612137012BE673715458E74256E8C7AD62
 # Installers from the owner's other repos: one commit each, plus the file's SHA-256.
 $nvimInstallerCommit = '55ea8ac1ceb2b0a977243a5f190911a6b1015178'
 $nvimInstallerSha256 = '3BA806439D39B7819A4C34FD298D0119FD932A32BD38F81C8985FFC7DBA2E2B1'
-$pspCommit           = 'd6a955015831e7e9312f72aa93ed0dc9fb843f20'
-$pspSetupSha256      = '9CA52E0F55675029D48DB344CC9D4E41BA55B9C7C0350AA5A12C0DE5C3FA89AF'
+$pspCommit           = 'b0c76e7617cf8ddadffb733b37e47ea040261605'
+$pspSetupSha256      = '495EE7255463996E7A6696C83E34EDA1A2F3259E32E6675CC774BD4DBD7F495D'
 # PowerShellPerfect's own bundle check (profile, theme.json, terminal-config.json at $pspCommit).
-$pspBundleSha256     = '88C27D21F36318093A37BACD7A5C1879E630134E53236DD24F6382812C02306B'
+$pspBundleSha256     = '7852688BC44D52FA7F909B1DC9DE53CF631189393154529D7D939EFF11368B41'
 # Neovim for WSL: the release tarball and the SHA-256 GitHub publishes for it.
 $nvimTarballVersion  = 'v0.12.6'
 $nvimTarballSha256   = '474430d53e6264f6d6dd18db42d6dc9df3a1b56ca9e88a325bbf860e1a811d87'
