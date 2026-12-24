@@ -21,7 +21,7 @@ BeforeAll {
 
     # The pure helpers, defined here without running the script.
     foreach ($name in 'Select-DriveLetter', 'ConvertFrom-DevDriveQuery', 'Merge-FilterList', 'Get-UpdatedPathValue',
-        'Get-MavenOptsValue', 'Get-CacheMap', 'Test-SamePath', 'Test-PathOnDrive', 'Get-BackupPath') {
+        'Get-MavenOptsValue', 'Get-CacheMap', 'Test-SamePath', 'Test-PathOnDrive', 'Get-BackupPath', 'Test-NotDevDrive', 'Get-VhdProblem') {
         $definition = $script:Functions | Where-Object { $_.Name -eq $name }
         . ([scriptblock]::Create($definition.Extent.Text))
     }
@@ -346,6 +346,234 @@ Describe 'Projects already on the Dev Drive' {
         $found.Count | Should -Be 2
         $found | Should -Contain 'new-project'
         $found | Should -Contain '.env.local'
+    }
+}
+
+Describe 'Projects already on the Dev Drive, nested' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Get-ForeignEntry' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'finds work that exists only inside a project both folders have' {
+        $src = Join-Path $TestDrive 'orig3'
+        $dst = Join-Path $TestDrive 'dev3'
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path $src 'app') 'src') 'main.c') -Force
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path $dst 'app') 'src') 'main.c') -Force
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path $dst 'app') 'src') 'new.c') -Force
+        $null = New-Item -ItemType File -Path (Join-Path (Join-Path (Join-Path (Join-Path $dst 'app') 'node_modules') 'x') 'i.js') -Force
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Be (Join-Path (Join-Path 'app' 'src') 'new.c')
+    }
+}
+
+Describe 'Projects already on the Dev Drive, edited there' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Get-ForeignEntry' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+        $script:Pair = {
+            param($Name, $SourceText, $DestinationText, $DestinationOffsetHours)
+            $src = Join-Path $TestDrive "$Name-src"
+            $dst = Join-Path $TestDrive "$Name-dst"
+            $null = New-Item -ItemType Directory -Path $src, $dst -Force
+            $a = Join-Path $src 'a.txt'
+            $b = Join-Path $dst 'a.txt'
+            [IO.File]::WriteAllText($a, $SourceText)
+            [IO.File]::WriteAllText($b, $DestinationText)
+            $base = [datetime]'2026-01-01T12:00:00Z'
+            (Get-Item -LiteralPath $a).LastWriteTimeUtc = $base
+            (Get-Item -LiteralPath $b).LastWriteTimeUtc = $base.AddHours($DestinationOffsetHours)
+            @{ Source = $src; Destination = $dst }
+        }
+    }
+
+    It 'refuses a file that was edited on the Dev Drive after the original' {
+        $p = & $script:Pair 'newer' 'old' 'edited on the Dev Drive' 1
+        $found = @(Get-ForeignEntry -Source $p.Source -Destination $p.Destination)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Match 'a\.txt .*newer'
+    }
+
+    It 'lets a newer file through when its content is the same' {
+        $p = & $script:Pair 'same' 'same text' 'same text' 1
+        @(Get-ForeignEntry -Source $p.Source -Destination $p.Destination) | Should -BeNullOrEmpty
+    }
+
+    It 'lets an older file through, because robocopy replaces it with the newer original' {
+        $p = & $script:Pair 'older' 'new' 'old content' -1
+        @(Get-ForeignEntry -Source $p.Source -Destination $p.Destination) | Should -BeNullOrEmpty
+    }
+
+    It 'allows two seconds of timestamp granularity' {
+        $p = & $script:Pair 'slack' 'a' 'b' 0
+        (Get-Item -LiteralPath (Join-Path $p.Destination 'a.txt')).LastWriteTimeUtc = ([datetime]'2026-01-01T12:00:01Z')
+        @(Get-ForeignEntry -Source $p.Source -Destination $p.Destination) | Should -BeNullOrEmpty
+    }
+
+    It 'refuses when a folder cannot be read, instead of treating it as empty' {
+        $src = Join-Path $TestDrive 'unreadable-src'
+        $dst = Join-Path $TestDrive 'unreadable-dst'
+        $null = New-Item -ItemType Directory -Path (Join-Path $src 'locked'), (Join-Path $dst 'locked') -Force
+        Mock Get-ChildItem { throw 'Access is denied' } -ParameterFilter { $LiteralPath -like '*unreadable-dst*locked' }
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Match 'locked.*cannot be read'
+    }
+
+    It 'still lets a run continue after git refreshed the index in the copy' {
+        $src = Join-Path $TestDrive 'git-src'
+        $dst = Join-Path $TestDrive 'git-dst'
+        foreach ($root in $src, $dst) { $null = New-Item -ItemType Directory -Path (Join-Path (Join-Path $root 'repo') '.git') -Force }
+        $base = [datetime]'2026-01-01T12:00:00Z'
+        foreach ($root in $src, $dst) {
+            [IO.File]::WriteAllText((Join-Path (Join-Path $root 'repo') 'a.txt'), 'x')
+            [IO.File]::WriteAllText((Join-Path (Join-Path (Join-Path $root 'repo') '.git') 'index'), $(if ($root -eq $src) { 'index as committed' } else { 'index refreshed by git status' }))
+            Get-ChildItem -LiteralPath $root -Recurse -File -Force | ForEach-Object { $_.LastWriteTimeUtc = $base }
+        }
+        (Get-Item -LiteralPath (Join-Path (Join-Path (Join-Path $dst 'repo') '.git') 'index')).LastWriteTimeUtc = $base.AddHours(1)
+        @(Get-ForeignEntry -Source $src -Destination $dst) | Should -BeNullOrEmpty
+    }
+
+    It 'does the same with a real git status in the copy' {
+        if (-not (Get-Command git -ErrorAction SilentlyContinue)) { Set-ItResult -Skipped -Because 'git is not installed'; return }
+        $src = Join-Path $TestDrive 'realgit-src'
+        $null = New-Item -ItemType Directory -Path $src -Force
+        git -C $src init -q 2>$null
+        [IO.File]::WriteAllText((Join-Path $src 'a.txt'), 'x')
+        git -C $src add a.txt 2>$null
+        git -C $src -c user.name=t -c user.email=t@example.invalid commit -q -m init 2>$null
+        $dst = Join-Path $TestDrive 'realgit-dst'
+        Copy-Item -LiteralPath $src -Destination $dst -Recurse -Force
+        $srcFiles = Get-ChildItem -LiteralPath $src -Recurse -File -Force
+        foreach ($f in $srcFiles) {
+            $copy = Join-Path $dst $f.FullName.Substring($src.Length).TrimStart('\', '/')
+            $target = Get-Item -LiteralPath $copy -Force
+            $target.IsReadOnly = $false   # git writes its objects read-only
+            $target.LastWriteTimeUtc = $f.LastWriteTimeUtc
+        }
+        git -c safe.directory='*' -C $dst status --porcelain 2>$null | Out-Null
+        @(Get-ForeignEntry -Source $src -Destination $dst) | Should -BeNullOrEmpty
+    }
+}
+
+Describe 'A VHDX left unformatted by a stopped run' {
+    It 'explains an empty or unformatted disk and leaves a prepared one alone' -ForEach @(
+        @{ Parts = 0; Fs = ''; Expected = 'no partition' }
+        @{ Parts = 1; Fs = ''; Expected = 'without a file system' }
+        @{ Parts = 1; Fs = 'RAW'; Expected = 'without a file system' }
+        @{ Parts = 1; Fs = 'ReFS'; Expected = $null }
+    ) {
+        $problem = Get-VhdProblem -PartitionCount $Parts -FileSystem $Fs
+        if ($Expected) { $problem | Should -Match $Expected } else { $problem | Should -BeNullOrEmpty }
+    }
+
+    It 'names the problem instead of only asking for a drive letter, and never formats' {
+        $setup = $script:Functions | Where-Object { $_.Name -eq 'Invoke-DevDriveSetup' }
+        $setup.Body.Extent.Text | Should -Match 'Get-VhdProblem'
+        $setup.Body.Extent.Text | Should -Match 'Nothing was formatted'
+    }
+}
+
+Describe 'Projects already on the Dev Drive, original changed shape' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Get-ForeignEntry' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+    }
+
+    It 'refuses a file where the original is now a folder' {
+        $src = Join-Path $TestDrive 'shape-src'
+        $dst = Join-Path $TestDrive 'shape-dst'
+        $null = New-Item -ItemType Directory -Path (Join-Path $src 'a.txt'), $dst -Force
+        [IO.File]::WriteAllText((Join-Path $dst 'a.txt'), 'work')
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Match 'a\.txt .*folder'
+    }
+
+    It 'refuses a file whose original cannot be read' {
+        $src = Join-Path $TestDrive 'unread-src'
+        $dst = Join-Path $TestDrive 'unread-dst'
+        $null = New-Item -ItemType Directory -Path $src, $dst -Force
+        [IO.File]::WriteAllText((Join-Path $src 'a.txt'), 'x')
+        [IO.File]::WriteAllText((Join-Path $dst 'a.txt'), 'x')
+        Mock Get-Item { $null } -ParameterFilter { $LiteralPath -like '*unread-src*a.txt' }
+        $found = @(Get-ForeignEntry -Source $src -Destination $dst)
+        $found.Count | Should -Be 1
+        $found[0] | Should -Match 'a\.txt .*cannot be read'
+    }
+}
+
+Describe 'The last copy before the old folder is given up' {
+    BeforeAll {
+        $definition = $script:Functions | Where-Object { $_.Name -eq 'Copy-LateChange' }
+        . ([scriptblock]::Create($definition.Extent.Text))
+        $script:Notes = New-Object System.Collections.Generic.List[string]
+        function Write-Note { param([string]$Text) $script:Notes.Add($Text) }
+    }
+
+    It 'says where the newest files may be when robocopy fails, and does not throw' {
+        function robocopy.exe { $global:LASTEXITCODE = 8 }
+        $script:Notes.Clear()
+        { Copy-LateChange -From 'D:\backup' -To 'X:\Prosjekter' } | Should -Not -Throw
+        $script:Notes.Count | Should -Be 1
+        $script:Notes[0] | Should -Match 'D:\\backup'
+        $script:Notes[0] | Should -Match 'compare'
+    }
+
+    It 'stays quiet when robocopy succeeds or only copies files' {
+        function robocopy.exe { $global:LASTEXITCODE = 1 }
+        $script:Notes.Clear()
+        Copy-LateChange -From 'D:\backup' -To 'X:\Prosjekter'
+        $script:Notes.Count | Should -Be 0
+    }
+
+    It 'is what Move-ProjectFolder calls after the switch' {
+        $move = $script:Functions | Where-Object { $_.Name -eq 'Move-ProjectFolder' }
+        $move.Body.Extent.Text | Should -Match 'Copy-LateChange -From \$backup -To \$Destination'
+    }
+}
+
+Describe 'Dev Drive check without English fsutil output' {
+    It 'rejects only a volume that is known not to be a Dev Drive, or an unreadable one that is not ReFS' -ForEach @(
+        @{ Known = $true; Fs = 'NTFS'; Expected = $false }
+        @{ Known = $false; Fs = 'ReFS'; Expected = $true }
+        @{ Known = $null; Fs = 'ReFS'; Expected = $false }
+        @{ Known = $null; Fs = 'NTFS'; Expected = $true }
+    ) {
+        Test-NotDevDrive -IsDevDrive $Known -FileSystem $Fs | Should -Be $Expected
+    }
+
+    It 'does not overwrite the allowed filter list when it could not be read' {
+        foreach ($name in 'Set-DevDriveFilter', 'Merge-FilterList', 'Invoke-DevDriveQuery') {
+            . ([scriptblock]::Create(($script:Functions | Where-Object { $_.Name -eq $name }).Extent.Text))
+        }
+        function Write-Note { param([string]$Text) $null = $Text }
+        function Write-Detail { param([string]$Text) $null = $Text }
+        Mock Invoke-DevDriveQuery { [pscustomobject]@{ Enabled = $null; AllowedFilters = $null } }
+        Mock Merge-FilterList { throw 'the unread list must not be merged and written back' }
+        { Set-DevDriveFilter -Wanted @('WdFilter') } | Should -Not -Throw
+        Should -Invoke Merge-FilterList -Times 0
+    }
+}
+
+Describe 'Diskpart script encoding' {
+    It 'refuses a VHDX path diskpart would read wrongly' {
+        . ([scriptblock]::Create(($script:Functions | Where-Object { $_.Name -eq 'New-DevDriveVhd' }).Extent.Text))
+        { New-DevDriveVhd -Path ('D:\Pr' + [char]0xF8 + 'sjekter\DevDrive.vhdx') -SizeGB 50 -WhatIf } | Should -Throw '*non-ASCII*'
+    }
+}
+
+Describe 'A failed junction after the rename' {
+    It 'puts the original folder back' {
+        $move = $script:Functions | Where-Object { $_.Name -eq 'Move-ProjectFolder' }
+        $junction = @($move.FindAll({ param($n) $n -is [System.Management.Automation.Language.CommandAst] -and
+                    $n.GetCommandName() -eq 'New-Item' -and $n.Extent.Text -match 'Junction' }, $true))
+        $junction.Count | Should -Be 1
+        $try = $junction[0].Parent
+        while ($try -and $try -isnot [System.Management.Automation.Language.TryStatementAst]) { $try = $try.Parent }
+        $try | Should -Not -BeNullOrEmpty
+        $try.CatchClauses[0].Body.Extent.Text | Should -Match '\[IO\.Directory\]::Move\(\$backup'
     }
 }
 

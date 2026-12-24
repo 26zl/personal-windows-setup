@@ -33,6 +33,22 @@ Describe 'setup.ps1 integrity' {
     }
 }
 
+Describe 'Pinned files' {
+    # The pin check CI runs, runnable from a clone before pushing.
+    It 'matches the <Name> pin in <Script> to <File>' -ForEach @(
+        @{ File = 'sysmon/sysmonconfig-export.xml'; Script = 'sysmon/install-sysmon.ps1'; Name = 'configSha256' }
+        @{ File = 'sysmon/install-sysmon.ps1'; Script = 'setup.ps1'; Name = 'sysmonScriptSha256' }
+        @{ File = 'hardening/harden-extras.ps1'; Script = 'setup.ps1'; Name = 'hardenScriptSha256' }
+        @{ File = 'devdrive/setup-devdrive.ps1'; Script = 'setup.ps1'; Name = 'devDriveScriptSha256' }
+    ) {
+        $text = [IO.File]::ReadAllText((Join-Path $PSScriptRoot $Script))
+        $m = [regex]::Match($text, '\$' + $Name + '\s*=\s*''([A-F0-9]{64})''')
+        $m.Success | Should -BeTrue
+        $actual = (Get-FileHash -LiteralPath (Join-Path $PSScriptRoot $File) -Algorithm SHA256).Hash
+        $actual | Should -Be $m.Groups[1].Value -Because "$Name in $Script must be refreshed whenever $File changes"
+    }
+}
+
 Describe 'Prompts' {
     It 'asks only through Confirm-Step' {
         $readHost = @($script:SetupCommands | Where-Object { $_.GetCommandName() -eq 'Read-Host' })

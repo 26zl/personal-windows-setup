@@ -65,6 +65,25 @@ jobs:
           $cfg.Run.Exit = $true
           Invoke-Pester -Configuration $cfg
 
+  # The health check is never run by the tests, which only read its text. It is read-only,
+  # so run it for real, in both editions and the way its header tells people to start it.
+  healthcheck-run:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Health check under pwsh
+        shell: pwsh
+        run: ./.github/scripts/Invoke-HealthCheckRun.ps1
+      - name: Health check under Windows PowerShell 5.1
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: ./.github/scripts/Invoke-HealthCheckRun.ps1
+      - name: Health check as a script block (the irm | iex route), 5.1
+        if: ${{ !cancelled() }}
+        shell: powershell
+        run: ./.github/scripts/Invoke-HealthCheckRun.ps1 -Mode ScriptBlock -Fast
+
   psscriptanalyzer:
     runs-on: ubuntu-latest
     timeout-minutes: 10

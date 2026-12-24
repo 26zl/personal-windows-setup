@@ -366,3 +366,167 @@ Describe 'Lookup tables' {
         $offenders | Should -BeNullOrEmpty -Because 'integer-keyed [ordered] tables index by position, so use a plain @{} hashtable'
     }
 }
+
+Describe 'Event and version handling' {
+    It 'reads unnamed event data by position' {
+        $assignment = $script:Ast.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$getData' }, $true) |
+            Select-Object -First 1
+        $block = [scriptblock]::Create($assignment.Right.Extent.Text.Trim().Trim('{', '}'))
+        $fakeEvent = [pscustomobject]@{
+            Properties = @([pscustomobject]@{ Value = 'app.exe' }, [pscustomobject]@{ Value = '1.0' }, [pscustomobject]@{ Value = 'x' }, [pscustomobject]@{ Value = 'mod.dll' })
+        }
+        $fakeEvent | Add-Member -MemberType ScriptMethod -Name ToXml -Value { '<Event><EventData><Data>app.exe</Data><Data>1.0</Data></EventData></Event>' }
+        & $block $fakeEvent 'AppName' 0 | Should -Be 'app.exe'
+        & $block $fakeEvent 'ModuleName' 3 | Should -Be 'mod.dll'
+        & $block $fakeEvent 'ModuleName' | Should -BeNullOrEmpty
+    }
+
+    It 'counts one power loss once when it logs both Kernel-Power 41 and event 6008' {
+        $script:Raw | Should -Match '\$unexpectedCount = \[math\]::Max\(\$hardResets\.Count, \$dirtyShutdown\.Count\)'
+    }
+
+    It 'reads the PowerShell major version from a preview build too' {
+        $script:Raw | Should -Not -Match '\[version\]\[string\]\$ctx\.PSVersion'
+    }
+
+    It 'treats the machine as activated when any matching Windows license row is active' {
+        $script:Raw | Should -Match '\$licenses \| Where-Object \{ \[int\]\$_\.LicenseStatus -eq 1 \}'
+    }
+}
+
+Describe 'Delegated audit without elevation' {
+    It 'does not let DeepBlueCLI report a clean Security log it was not allowed to read' {
+        $script:Raw | Should -Match "(?s)\`$logName -eq 'security' -and -not \`$script:Ctx\.IsAdmin.{0,200}\`$deepBlueFailures \+="
+    }
+    It 'treats an account name by SID, so a localized Everyone is still found' {
+        $script:Raw | Should -Match "'S-1-1-0', 'S-1-5-11', 'S-1-5-32-545'"
+    }
+    It 'counts a low or critical battery as running on battery' {
+        $script:Raw | Should -Match ([regex]::Escape('$onBattery = ("$status" -in ''1'', ''4'', ''5'')'))
+    }
+    It 'does not skip the System Restore point check silently when the cmdlet is missing' {
+        $script:Raw | Should -Match 'Get-ComputerRestorePoint is missing in PowerShell 7'
+    }
+}
+
+Describe 'Event log reads' {
+    BeforeAll {
+        $assignment = $script:Ast.FindAll({ param($n)
+                $n -is [System.Management.Automation.Language.AssignmentStatementAst] -and $n.Left.Extent.Text -eq '$getEvents' }, $true) |
+            Select-Object -First 1
+        $script:GetEvents = [scriptblock]::Create($assignment.Right.Extent.Text.Trim().Trim('{', '}'))
+        # Stands in for the cmdlet, which does not exist on Linux.
+        if (-not (Get-Command Get-WinEvent -ErrorAction SilentlyContinue)) {
+            function Get-WinEvent {
+                [Diagnostics.CodeAnalysis.SuppressMessageAttribute('PSAvoidOverwritingBuiltInCmdlets', '', Justification = 'Test stub for a cmdlet that is missing on Linux.')]
+                param($FilterHashtable, $MaxEvents, $ErrorAction)
+                $null = $FilterHashtable, $MaxEvents, $ErrorAction
+            }
+        }
+        $script:ErrorWith = {
+            param($Id)
+            [System.Management.Automation.ErrorRecord]::new([Exception]::new('x'), $Id, [System.Management.Automation.ErrorCategory]::ObjectNotFound, $null)
+        }
+    }
+
+    It 'returns an empty array, not $null, when no event matches' {
+        $record = & $script:ErrorWith 'NoMatchingEventsFound,Microsoft.PowerShell.Commands.GetWinEventCommand'
+        Mock Get-WinEvent { throw $record }
+        $result = & $script:GetEvents @{ LogName = 'System' } 10
+        $null -eq $result | Should -BeFalse
+        @($result).Count | Should -Be 0
+    }
+
+    It 'returns $null when the log could not be read' {
+        $record = & $script:ErrorWith 'System.UnauthorizedAccessException,Microsoft.PowerShell.Commands.GetWinEventCommand'
+        Mock Get-WinEvent { throw $record }
+        $null -eq (& $script:GetEvents @{ LogName = 'Application' } 10) | Should -BeTrue
+    }
+
+    It 'turns an unreadable log into a skip at every call site' {
+        $calls = [regex]::Matches($script:Raw, '=\s*& \$getEvents').Count
+        $guards = [regex]::Matches($script:Raw, "\`$null -eq \`$(bugchecks|whea|appEvents|svcEvents|diskEvents)\b").Count +
+        [regex]::Matches($script:Raw, 'storageUnreadable\)|\$null -eq \$kernelPower').Count
+        $calls | Should -Be 8
+        $guards | Should -BeGreaterOrEqual 7
+    }
+}
+
+Describe 'Root certificate names' {
+    BeforeAll {
+        $fn = $script:Functions | Where-Object Name -eq 'Test-KnownRootSubject'
+        . ([scriptblock]::Create($fn.Extent.Text))
+    }
+
+    It 'recognises real public CA names by organization or common name' -ForEach @(
+        @{ Subject = 'CN=DigiCert Global Root G2, OU=www.digicert.com, O=DigiCert Inc, C=US' }
+        @{ Subject = 'CN=ISRG Root X1, O=Internet Security Research Group, C=US' }
+        @{ Subject = 'CN=UCA Global G2 Root, O=UniTrust, C=CN' }
+        @{ Subject = 'CN=Class 3 Public Primary Certification Authority, O="VeriSign, Inc.", C=US' }
+    ) {
+        Test-KnownRootSubject -Subject $Subject | Should -BeTrue
+    }
+
+    It 'does not accept a generic "Root CA" name, a lookalike inside a word, or a token in another field' -ForEach @(
+        @{ Subject = 'CN=Something Root CA, O=Contoso' }
+        @{ Subject = 'CN=Educational Root, O=Educa Ltd' }
+        @{ Subject = 'CN=Proxy, OU=Microsoft, O=Contoso' }
+        @{ Subject = 'CN=Banff Gateway, O=Contoso' }
+    ) {
+        Test-KnownRootSubject -Subject $Subject | Should -BeFalse
+    }
+}
+
+Describe 'Settings that depend on the active antivirus' {
+    It 'reads the cloud, PUA, network protection, controlled folder and ASR settings only when Defender is the active antivirus' {
+        foreach ($name in 'MAPSReporting', 'PUAProtection', 'EnableNetworkProtection', 'EnableControlledFolderAccess', 'AttackSurfaceReductionRules_Ids') {
+            $use = @($script:Ast.FindAll({ param($n)
+                        $n -is [System.Management.Automation.Language.MemberExpressionAst] -and $n.Member.Extent.Text -eq $name }, $true)) |
+                Select-Object -First 1
+            $use | Should -Not -BeNullOrEmpty -Because $name
+            $guarded = $false
+            for ($p = $use.Parent; $p; $p = $p.Parent) {
+                if ($p -is [System.Management.Automation.Language.IfStatementAst] -and $p.Clauses[0].Item1.Extent.Text -eq '$defenderNormalMode') { $guarded = $true }
+            }
+            $guarded | Should -BeTrue -Because "$name must not warn while another antivirus is active"
+        }
+    }
+}
+
+Describe 'Event logs that do not overwrite' {
+    It 'reports a full log in Retain mode, and no longer says it has not filled up' {
+        $retain = $script:Raw.IndexOf("[string]`$info.LogMode -eq 'Retain' -and `$fillPct -ge 90")
+        $notWrapped = $script:Raw.IndexOf('if (-not $hasWrapped) {')
+        $retain | Should -BeGreaterThan 0
+        $retain | Should -BeLessThan $notWrapped
+        $script:Raw | Should -Match "is full and set not to overwrite"
+        $script:Raw | Should -Match '\$null -eq \$freshSpan\.Days -and \$info\.RecordCount -gt 0'
+    }
+}
+
+Describe 'Behaviour seen on a real Windows Server 2025 run' {
+    It 'judges uptime by whether the boot time was read, not by whether it rounds to zero' {
+        $script:Raw | Should -Match '(?s)# 5\. Uptime\s+if \(\$null -eq \$ctx\.LastBoot\)'
+    }
+
+    It 'lists only roots that are both unfamiliar by name and created in the last year' {
+        $script:Raw | Should -Match 'NotBefore -gt \$now\.AddDays\(-365\) -and -not \(Test-KnownRootSubject'
+    }
+
+    It 'does not judge the temperature of a virtual disk' {
+        $script:Raw | Should -Match 'if \(-not \$script:Ctx\.IsVM -and \$null -ne \$rc\.Temperature'
+    }
+
+    It 'shows the first readable line of a failed winget run, not its progress bar' {
+        $script:Raw | Should -Match "Where-Object \{ \`$_ -match '\[A-Za-z\]\{4\}' \}"
+    }
+
+    It 'prints the volume letter once in the BitLocker evidence' {
+        $script:Raw | Should -Not -Match 'System volume \{0\}: protection off'
+    }
+
+    It 'does not blame PowerShell 7 when restore points cannot be listed on Windows PowerShell' {
+        $script:Raw | Should -Not -Match 'PowerShell 7 does not have it'
+    }
+}

@@ -182,6 +182,22 @@ function Get-CacheMap {
     )
 }
 
+function Test-NotDevDrive {
+    # True when the volume is known not to be a Dev Drive. fsutil's text is English only, so an
+    # unreadable answer falls back to the file system: a Dev Drive is always ReFS.
+    param($IsDevDrive, [string]$FileSystem)
+    if ($null -ne $IsDevDrive) { return -not $IsDevDrive }
+    $FileSystem -ne 'ReFS'
+}
+
+function Get-VhdProblem {
+    # Why an attached VHDX has no usable volume, or $null when it looks fine. Nothing here formats it.
+    param([int]$PartitionCount, [string]$FileSystem)
+    if ($PartitionCount -eq 0) { return 'has no partition, so an earlier run stopped before the disk was prepared' }
+    if (-not $FileSystem -or $FileSystem -eq 'RAW') { return 'has a partition without a file system, so an earlier run stopped before it was formatted' }
+    $null
+}
+
 function Test-SamePath {
     param([string]$A, [string]$B)
     if (-not $A -or -not $B) { return $false }
@@ -331,12 +347,43 @@ function Get-GitSnapshot {
 }
 
 function Get-ForeignEntry {
-    # Names directly in $Destination that $Source lacks; robocopy /MIR deletes them, except node_modules, which it skips.
+    # What robocopy /MIR would destroy in $Destination, at any depth: paths $Source lacks, files edited
+    # there after the original was (robocopy copies the older source over them), and folders that cannot
+    # be read. node_modules is skipped, as robocopy skips it, and so is git's own .git\index, which
+    # git rewrites on a plain 'git status' in the copy.
     param([string]$Source, [string]$Destination)
     if (-not (Test-Path -LiteralPath $Destination -PathType Container)) { return @() }
-    @(Get-ChildItem -LiteralPath $Destination -Force -ErrorAction SilentlyContinue |
-        Where-Object { $_.Name -ne 'node_modules' -and -not (Test-Path -LiteralPath (Join-Path $Source $_.Name)) } |
-        ForEach-Object { $_.Name })
+    $found = New-Object System.Collections.Generic.List[string]
+    $stack = New-Object System.Collections.Generic.Stack[string]
+    $stack.Push('')
+    while ($stack.Count -gt 0) {
+        $relative = $stack.Pop()
+        $folder = if ($relative) { Join-Path $Destination $relative } else { $Destination }
+        try { $items = @(Get-ChildItem -LiteralPath $folder -Force -ErrorAction Stop) }
+        catch { $found.Add(('{0} (cannot be read: {1})' -f $(if ($relative) { $relative } else { $Destination }), $_.Exception.Message)); continue }
+        foreach ($item in $items) {
+            if ($item.Name -eq 'node_modules') { continue }
+            $path = if ($relative) { Join-Path $relative $item.Name } else { $item.Name }
+            $original = Join-Path $Source $path
+            if (-not (Test-Path -LiteralPath $original)) { $found.Add($path); continue }
+            if ($item.PSIsContainer) {
+                if (-not ($item.Attributes -band [IO.FileAttributes]::ReparsePoint)) { $stack.Push($path) }
+                continue
+            }
+            if ($path -match '(^|[\\/])\.git[\\/](modules[\\/].+[\\/])?index$') { continue }
+            # Two seconds of slack for file systems that store coarser times.
+            $older = Get-Item -LiteralPath $original -Force -ErrorAction SilentlyContinue
+            if (-not $older) { $found.Add("$path (the original cannot be read)"); continue }
+            if ($older.PSIsContainer) { $found.Add("$path (a file here, but a folder in the original)"); continue }
+            if ($item.LastWriteTimeUtc -le $older.LastWriteTimeUtc.AddSeconds(2)) { continue }
+            try {
+                $same = $item.Length -eq $older.Length -and
+                (Get-FileHash -LiteralPath $item.FullName -Algorithm SHA256).Hash -eq (Get-FileHash -LiteralPath $original -Algorithm SHA256).Hash
+            } catch { $same = $false }
+            if (-not $same) { $found.Add("$path (newer on the Dev Drive)") }
+        }
+    }
+    @($found)
 }
 
 function Test-OwnVhdFolder {
@@ -421,6 +468,8 @@ function New-DevDriveVhd {
     param([string]$Path, [int]$SizeGB, [switch]$Fixed)
     $ErrorActionPreference = 'Continue'
     $kind = if ($Fixed) { 'fixed' } else { 'expandable' }
+    # The diskpart script is plain ASCII, so any other character would be turned into a different file name.
+    if ($Path -cmatch '[^\x20-\x7E]') { throw "diskpart cannot create $Path because the path has non-ASCII characters; use -VhdPath with an ASCII folder name." }
     if (-not $PSCmdlet.ShouldProcess($Path, "create a $SizeGB GB $kind VHDX")) { return $false }
     $staging = New-StagingDirectory -Confirm:$false
     try {
@@ -463,6 +512,11 @@ function Set-DevDriveFilter {
     $ErrorActionPreference = 'Continue'
     $query = Invoke-DevDriveQuery
     if ($query.Enabled -eq $false) { throw "Dev Drive support is turned off on this PC ('fsutil devdrv query'). A policy may manage it; 'fsutil devdrv enable' turns it on." }
+    # setFiltersAllowed replaces the whole list, so it is only safe to call once the current one has been read.
+    if ($null -eq $query.AllowedFilters) {
+        Write-Note "could not read the filters allowed on Dev Drives from 'fsutil devdrv query' (a non-English Windows?); left as they are. Run: fsutil devdrv setFiltersAllowed (the current list plus $($Wanted -join ', '))"
+        return
+    }
     $current = @($query.AllowedFilters | Where-Object { $_ })
     $merged = Merge-FilterList -Current $current -Wanted $Wanted
     if (($current -join ',') -eq ($merged -join ',')) { Write-Detail "filters allowed on Dev Drives: $($merged -join ', ')"; return }
@@ -680,6 +734,19 @@ function Set-TreeOwner {
     if ($failed) { Write-Note "$failed item(s) under $Root kept their old owner" }
 }
 
+function Copy-LateChange {
+    # The last pass, for anything written between the copy and the switch. The switch is already
+    # done, so a failure is a note and not an error: the newer files may then exist only in $From.
+    [CmdletBinding(SupportsShouldProcess)]
+    param([string]$From, [string]$To)
+    $ErrorActionPreference = 'Continue'
+    if (-not $PSCmdlet.ShouldProcess($To, "copy files newer than the copy from $From")) { return }
+    $null = & robocopy.exe $From $To /E /XO /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /NP /NFL /NDL 2>&1
+    if ($LASTEXITCODE -ge 8) {
+        Write-Note "the last copy of files changed during the move failed (robocopy exit $LASTEXITCODE). Anything written in the last seconds may exist only in $From; compare $From with $To before you delete $From."
+    }
+}
+
 function Move-ProjectFolder {
     # Copies $Source to $Destination without node_modules, checks the copy, renames $Source to a
     # backup on its own drive and leaves a directory junction at the old path.
@@ -697,7 +764,7 @@ function Move-ProjectFolder {
     if (-not $PSCmdlet.ShouldProcess($Source, "copy to $Destination, check it, rename the original to $backup and leave a link")) { return }
     # The copy mirrors $Source, so work that exists only on the Dev Drive would be deleted.
     $foreign = @(Get-ForeignEntry -Source $item.FullName -Destination $Destination)
-    if ($foreign.Count) { throw "$Destination holds entries that $Source does not have, and the copy would delete them: $($foreign -join ', '). Move them out of $Destination and run this again; nothing was copied." }
+    if ($foreign.Count) { throw "$Destination holds work the copy would delete or overwrite (entries $Source does not have, files edited there after the original, folders that cannot be read): $(($foreign | Select-Object -First 10) -join ', ')$(if ($foreign.Count -gt 10) { " and $($foreign.Count - 10) more" }). Move them out of $Destination and run this again; nothing was copied." }
 
     Write-Detail "copying $Source to $Destination (node_modules is left out; reinstall it from the lockfile)"
     $output = & robocopy.exe $Source $Destination /MIR /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /MT:16 /NP /NFL /NDL 2>&1
@@ -730,9 +797,15 @@ function Move-ProjectFolder {
         }
         throw "could not move $Source aside, because a program has a file or folder in it open (VS Code, a terminal, Explorer).$holders Close those and run this again; the copy on the Dev Drive is kept and refreshed. ($reason)"
     }
-    $null = New-Item -ItemType Junction -Path $Source -Target $Destination -ErrorAction Stop
+    try { $null = New-Item -ItemType Junction -Path $Source -Target $Destination -ErrorAction Stop }
+    catch {
+        $reason = $_.Exception.Message
+        # Put the original back, so the old path never ends up missing.
+        try { [IO.Directory]::Move($backup, $item.FullName) } catch { $reason += " (and $backup could not be renamed back to ${Source}: $($_.Exception.Message))" }
+        throw "could not link $Source to ${Destination}: $reason"
+    }
     # Anything written in the seconds between the copy and the switch.
-    $null = & robocopy.exe $backup $Destination /E /XO /XD node_modules /COPY:DAT /DCOPY:DAT /SJ /SL /R:1 /W:1 /NP /NFL /NDL 2>&1
+    Copy-LateChange -From $backup -To $Destination
     Write-Detail "the original is kept in $backup; delete it once everything works"
     $needs = @(Get-ChildItem -LiteralPath $backup -Recurse -Depth 3 -Directory -Filter node_modules -ErrorAction SilentlyContinue |
         Where-Object { $_.FullName -notmatch '\\node_modules\\.*node_modules$' -and $_.FullName -notmatch '\\\.next\\' } |
@@ -813,7 +886,7 @@ function Invoke-DevDriveSetup {
     $letter = $null
     $vhd = $VhdPath
     if ($DriveLetter -and (Get-Volume -DriveLetter $DriveLetter -ErrorAction SilentlyContinue)) {
-        if ($isAdmin -and (Invoke-DevDriveQuery -Letter $DriveLetter).IsDevDrive -ne $true) { throw "${DriveLetter}: exists and is not a Dev Drive" }
+        if ($isAdmin -and (Test-NotDevDrive -IsDevDrive (Invoke-DevDriveQuery -Letter $DriveLetter).IsDevDrive -FileSystem (Get-Volume -DriveLetter $DriveLetter).FileSystem)) { throw "${DriveLetter}: exists and is not a Dev Drive" }
         $letter = $DriveLetter.ToUpperInvariant()
         if (-not $vhd) { $vhd = Get-VhdPathForLetter -Letter $letter }
     }
@@ -831,7 +904,16 @@ function Invoke-DevDriveSetup {
         $disk = Mount-DevDriveVhd -Path $vhd
         if ($disk) { $letter = [string](Get-Partition -DiskNumber $disk.Number | Where-Object DriveLetter | Select-Object -First 1).DriveLetter }
         if (-not $letter -and $WhatIfPreference) { $letter = if ($DriveLetter) { $DriveLetter.ToUpperInvariant() } else { '?' } }
-        if (-not $letter) { throw "$vhd is attached but its volume has no drive letter; give it one in Disk Management or pass -DriveLetter" }
+        if (-not $letter) {
+            $problem = $null
+            if ($disk) {
+                $partitions = @(Get-Partition -DiskNumber $disk.Number -ErrorAction SilentlyContinue)
+                $volume = $partitions | ForEach-Object { Get-Volume -Partition $_ -ErrorAction SilentlyContinue } | Select-Object -First 1
+                $problem = Get-VhdProblem -PartitionCount $partitions.Count -FileSystem ([string]$volume.FileSystem)
+            }
+            if ($problem) { throw "$vhd is attached but $problem. Nothing was formatted. Either delete the file (after detaching it in Disk Management) and run this again to start over, or format it yourself with Format-Volume -DevDrive and run this again." }
+            throw "$vhd is attached but its volume has no drive letter; give it one in Disk Management or pass -DriveLetter"
+        }
     }
 
     $created = $false

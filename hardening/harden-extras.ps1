@@ -170,13 +170,24 @@ function Start-ChangeRecord {
         Before     = Join-Path $dir "hardening-before-$stamp.json"
         After      = Join-Path $dir "hardening-after-$stamp.json"
     }
+    $script:ChangeRecord.Transcribing = $false
     try {
         $null = New-Item -ItemType Directory -Path $dir -Force -ErrorAction Stop
         # Keep 90 days of hardening records.
         Get-ChildItem -LiteralPath $dir -File -Filter 'hardening-*' -ErrorAction SilentlyContinue |
             Where-Object { $_.LastWriteTime -lt (Get-Date).AddDays(-90) } |
             Remove-Item -Force -ErrorAction SilentlyContinue
+    } catch {
+        Write-Host "    could not prepare the change record folder: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    # A session that is already transcribing refuses a second transcript; the values still get saved.
+    try {
         Start-Transcript -Path $script:ChangeRecord.Transcript -Append | Out-Null
+        $script:ChangeRecord.Transcribing = $true
+    } catch {
+        Write-Host "    no separate transcript: $($_.Exception.Message)" -ForegroundColor Yellow
+    }
+    try {
         [IO.File]::WriteAllText($script:ChangeRecord.Before, ((Get-HardeningState) | ConvertTo-Json -Depth 4), (New-Object Text.UTF8Encoding($false)))
         Write-Host "    values before the change saved to $($script:ChangeRecord.Before)" -ForegroundColor DarkGray
     } catch {
@@ -470,6 +481,8 @@ if ($applied -eq 0) { Write-Host "Hardening pass finished - nothing changed." -F
 else { Write-Host "Hardening pass finished - $applied item(s) applied. Reboot so all of them take effect." -ForegroundColor Green }
 if ($script:ChangeRecord) {
     Write-Host "Change record: $($script:ChangeRecord.Before) and $($script:ChangeRecord.After)" -ForegroundColor DarkGray
-    try { Stop-Transcript | Out-Null } catch { Write-Verbose -Message 'The transcript was not running.' }
+    if ($script:ChangeRecord.Transcribing) {
+        try { Stop-Transcript | Out-Null } catch { Write-Verbose -Message 'The transcript was not running.' }
+    }
 }
 $ErrorActionPreference = $previousErrorAction
